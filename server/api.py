@@ -30,7 +30,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Depends, Header
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Depends, Header, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -44,6 +44,7 @@ from app.snapshot_manager import (undo_request, list_snapshots, restore_snapshot
                                    run_daily_maintenance)
 from app.user_store import (register as user_register, login as user_login,
                              validate_token, delete_user)
+from app.transcriber import transcribe as whisper_transcribe
 
 app = FastAPI(title="Butler Agent API", version="0.2.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
@@ -265,6 +266,67 @@ def submit_request(req: AgentRequest, background_tasks: BackgroundTasks,
     background_tasks.add_task(_run_agent_task, request_id, user_id,
                               req.request_text, req.language)
 
+    return RequestStatus(**_status_filter(entry))
+
+
+@app.post("/request/voice", response_model=RequestStatus)
+async def submit_voice_request(
+    audio: UploadFile = File(...),
+    language: str = Form("zh-Hans"),
+    background_tasks: BackgroundTasks = BackgroundTasks(),
+    user: dict = Depends(get_current_user),
+):
+    """Submit a voice request. Server transcribes via Whisper, then runs agent."""
+    user_id = user["user_id"]
+    workspace = DATA_DIR / user_id
+    if not workspace.exists():
+        raise HTTPException(404, f"User workspace not found: {user_id}")
+
+    # Read audio
+    audio_bytes = await audio.read()
+    if len(audio_bytes) < 1000:
+        raise HTTPException(400, "Audio file too small")
+
+    # Transcribe
+    try:
+        # Map language code to Whisper language hint
+        lang_hint = language.split("-")[0] if language else None  # "zh-Hans" → "zh"
+        request_text = whisper_transcribe(audio_bytes, filename=audio.filename or "recording.m4a",
+                                          language=lang_hint)
+    except ValueError as e:
+        raise HTTPException(422, str(e))  # "too short or unclear"
+    except RuntimeError as e:
+        raise HTTPException(502, f"Transcription failed: {e}")
+
+    # Create request entry (same as text endpoint)
+    request_id = datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6]
+    now = datetime.now().isoformat()
+
+    entry = {
+        "request_id": request_id,
+        "user_id": user_id,
+        "request_text": request_text,
+        "language": language,
+        "status": "queued",
+        "stage": None,
+        "summary": None,
+        "message": None,
+        "diff_text": None,
+        "plan": None,
+        "changed_files": None,
+        "timing_ms": None,
+        "created_at": now,
+        "completed_at": None,
+    }
+
+    with _lock:
+        _requests[request_id] = entry
+
+    background_tasks.add_task(_run_agent_task, request_id, user_id,
+                              request_text, language)
+
+    # Return status with transcribed text in summary so app can show it
+    entry["summary"] = request_text
     return RequestStatus(**_status_filter(entry))
 
 
