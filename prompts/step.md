@@ -17,7 +17,7 @@ PREVIOUS STEPS LOG (stdout and results from earlier steps, use this to inform yo
 
 1. Python 3.11. Standard library + pandas + numpy + scipy + scikit-learn + matplotlib + seaborn + statsmodels + pyarrow + fastparquet + openpyxl + pydantic + python-dateutil.
 2. Your code runs in a sandbox. Two CSV files are pre-copied to the working directory: `items.csv` and `shopping.csv`. Read and write using these exact filenames (e.g. `pd.read_csv("items.csv")`). Do not use absolute paths or create new CSVs.
-3. 
+3. Use print smartly, any printed message will be captured by stdout, then fed to the next agent as context. For queries: print the answer. For mutations: print what changed. This is the ONLY output your code needs to produce.
 
 # RULES (Reminders)
 
