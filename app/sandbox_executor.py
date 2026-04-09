@@ -16,7 +16,11 @@ def create_run_dir(request_dir: Path, step_id: int) -> Path:
     """Create a run directory for a specific step under the request dir."""
     run_dir = request_dir / "runs" / f"{step_id:03d}"
     (run_dir / "input").mkdir(parents=True, exist_ok=True)
-    (run_dir / "output").mkdir(parents=True, exist_ok=True)
+    output_dir = run_dir / "output"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    # Make output writable by sandbox user (runs as non-root in Docker)
+    import os
+    os.chmod(output_dir, 0o777)
     return run_dir
 
 
