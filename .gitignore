@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Runtime data (per-request dirs, sandbox runs)
+runtime/
+
+# User data (created at runtime, contains user CSVs)
+data/
+
+# OS
+.DS_Store
+
+# IDE
+.idea/
+.vscode/

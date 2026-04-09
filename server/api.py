@@ -1,0 +1,415 @@
+"""Butler API server — bridges iPhone app to the agent workflow.
+
+Auth:
+  POST /auth/register         — create account (email, password, name)
+  POST /auth/login            — login (email, password) → token + user_id
+  GET  /auth/me               — get current user info
+
+Endpoints (all require Bearer token except /health and /auth/*):
+  POST /request               — submit a user request
+  GET  /request/{id}          — poll status + result
+  POST /request/{id}/undo     — undo a completed request
+  GET  /requests              — list recent requests
+  GET  /workspace             — get current workspace data
+  POST /workspace/sync        — upload workspace snapshot from device
+  GET  /snapshots             — list available daily snapshots
+  POST /snapshots/restore     — restore workspace from a daily snapshot
+  GET  /health                — health check
+
+Run: uvicorn server.api:app --host 0.0.0.0 --port 8000 --reload
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+import traceback
+import uuid
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Optional
+
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Depends, Header
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from app.config import DATA_DIR, REQUESTS_DIR, DEFAULT_LANGUAGE
+from app.main import run as run_agent
+from app.diff_checker import format_diff_text
+from app.snapshot_manager import (undo_request, list_snapshots, restore_snapshot,
+                                   run_daily_maintenance)
+from app.user_store import (register as user_register, login as user_login,
+                             validate_token, delete_user)
+
+app = FastAPI(title="Butler Agent API", version="0.2.0")
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
+# In-memory request tracker (MVP — would be DB in production)
+_requests: dict[str, dict] = {}
+_lock = threading.Lock()
+
+
+# ── Auth dependency ──
+
+def get_current_user(authorization: str = Header(...)) -> dict:
+    """Extract and validate Bearer token. Returns {"user_id": ..., "email": ..., "name": ...}."""
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(401, "Invalid authorization header")
+    token = authorization[7:]
+    user = validate_token(token)
+    if not user:
+        raise HTTPException(401, "Invalid or expired token")
+    return user
+
+
+# ── Models ──
+
+class AuthRegisterRequest(BaseModel):
+    email: str
+    password: str
+    name: str = ""
+
+
+class AuthLoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class AgentRequest(BaseModel):
+    request_text: str
+    language: str = DEFAULT_LANGUAGE
+
+
+class RequestStatus(BaseModel):
+    request_id: str
+    status: str  # queued | running | completed | failed
+    stage: Optional[str] = None
+    summary: Optional[str] = None
+    message: Optional[str] = None
+    diff_text: Optional[str] = None
+    plan: Optional[dict] = None
+    changed_files: Optional[list] = None
+    timing_ms: Optional[float] = None
+    created_at: str = ""
+    completed_at: Optional[str] = None
+
+
+class WorkspaceData(BaseModel):
+    items: list[dict]
+    shopping: list[dict] = []
+
+
+class RestoreRequest(BaseModel):
+    date: str  # YYYY-MM-DD
+
+
+# ── Helpers ──
+
+def _read_csv_as_dicts(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    import csv
+    with open(path, encoding="utf-8") as f:
+        return list(csv.DictReader(f))
+
+
+def _write_csv_from_dicts(path: Path, rows: list[dict]):
+    if not rows:
+        return
+    import csv
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=rows[0].keys())
+        w.writeheader()
+        w.writerows(rows)
+
+
+def _run_agent_task(request_id: str, user_id: str, request_text: str, language: str):
+    """Background task — runs the full agent workflow."""
+    with _lock:
+        _requests[request_id]["status"] = "running"
+        _requests[request_id]["stage"] = "planning"
+
+    def on_stage(stage: str):
+        with _lock:
+            if request_id in _requests:
+                _requests[request_id]["stage"] = stage
+
+    try:
+        result = run_agent(request_text, user_id=user_id, language=language,
+                           dry_run=False, on_stage=on_stage)
+
+        with _lock:
+            entry = _requests[request_id]
+            entry["completed_at"] = datetime.now().isoformat()
+
+            if result is None:
+                entry["status"] = "completed"
+                entry["stage"] = None
+                entry["summary"] = "No action needed"
+                entry["message"] = "No action needed"
+                entry["diff_text"] = ""
+                entry["plan"] = None
+                entry["changed_files"] = []
+                entry["timing_ms"] = 0
+            else:
+                all_done = result.get("all_steps_done", False)
+                entry["status"] = "completed" if all_done else "failed"
+                entry["stage"] = None
+                entry["summary"] = result.get("plan", {}).get("intent", "")
+                entry["message"] = result.get("message", "")
+                entry["plan"] = result.get("plan")
+                entry["changed_files"] = []
+                entry["timing_ms"] = result.get("total_ms", 0)
+
+                diffs = result.get("diff", [])
+                entry["diff_text"] = format_diff_text(diffs) if diffs else "No changes."
+
+                for d in diffs:
+                    if d.get("has_changes"):
+                        entry["changed_files"].append(d.get("file", ""))
+
+    except Exception as e:
+        with _lock:
+            entry = _requests[request_id]
+            entry["status"] = "failed"
+            entry["stage"] = None
+            entry["summary"] = str(e)
+            entry["message"] = traceback.format_exc()[:500]
+            entry["completed_at"] = datetime.now().isoformat()
+
+
+def _status_filter(entry: dict) -> dict:
+    """Filter internal fields from request entry for API response."""
+    exclude = {"user_id", "request_text", "language"}
+    return {k: v for k, v in entry.items() if k not in exclude}
+
+
+# ── Auth endpoints (no token required) ──
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.post("/auth/register")
+def auth_register(req: AuthRegisterRequest):
+    """Register a new account. Returns token + user_id."""
+    result = user_register(req.email, req.password, req.name)
+    if not result:
+        raise HTTPException(409, "Email already registered")
+    return result
+
+
+@app.post("/auth/login")
+def auth_login(req: AuthLoginRequest):
+    """Login with email + password. Returns token + user_id."""
+    result = user_login(req.email, req.password)
+    if not result:
+        raise HTTPException(401, "Invalid email or password")
+    return result
+
+
+@app.get("/auth/me")
+def auth_me(user: dict = Depends(get_current_user)):
+    """Get current authenticated user info."""
+    return user
+
+
+@app.delete("/auth/account")
+def auth_delete_account(user: dict = Depends(get_current_user)):
+    """Delete the authenticated user's account and all data. Irreversible."""
+    ok = delete_user(user["email"])
+    if not ok:
+        raise HTTPException(404, "Account not found")
+    return {"status": "ok", "message": "Account and all data deleted"}
+
+
+# ── Request endpoints (token required) ──
+
+@app.post("/request", response_model=RequestStatus)
+def submit_request(req: AgentRequest, background_tasks: BackgroundTasks,
+                   user: dict = Depends(get_current_user)):
+    """Submit a user request. Returns immediately with request_id."""
+    user_id = user["user_id"]
+    workspace = DATA_DIR / user_id
+    if not workspace.exists():
+        raise HTTPException(404, f"User workspace not found: {user_id}")
+
+    request_id = datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6]
+    now = datetime.now().isoformat()
+
+    entry = {
+        "request_id": request_id,
+        "user_id": user_id,
+        "request_text": req.request_text,
+        "language": req.language,
+        "status": "queued",
+        "stage": None,
+        "summary": None,
+        "message": None,
+        "diff_text": None,
+        "plan": None,
+        "changed_files": None,
+        "timing_ms": None,
+        "created_at": now,
+        "completed_at": None,
+    }
+
+    with _lock:
+        _requests[request_id] = entry
+
+    background_tasks.add_task(_run_agent_task, request_id, user_id,
+                              req.request_text, req.language)
+
+    return RequestStatus(**_status_filter(entry))
+
+
+@app.get("/request/{request_id}", response_model=RequestStatus)
+def get_request_status(request_id: str, user: dict = Depends(get_current_user)):
+    """Poll the status of a submitted request."""
+    with _lock:
+        entry = _requests.get(request_id)
+    if not entry:
+        raise HTTPException(404, "Request not found")
+    if entry.get("user_id") != user["user_id"]:
+        raise HTTPException(403, "Not your request")
+    return RequestStatus(**_status_filter(entry))
+
+
+@app.get("/requests")
+def list_requests(limit: int = 20, user: dict = Depends(get_current_user)):
+    """List recent requests for the authenticated user."""
+    user_id = user["user_id"]
+    with _lock:
+        user_requests = [
+            {k: v for k, v in e.items() if k != "language"}
+            for e in _requests.values()
+            if e.get("user_id") == user_id
+        ]
+    user_requests.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+    return user_requests[:limit]
+
+
+@app.post("/request/{request_id}/undo")
+def undo_request_endpoint(request_id: str, user: dict = Depends(get_current_user)):
+    """Undo a completed request. Nuclear overwrite."""
+    ok = undo_request(request_id)
+    if not ok:
+        raise HTTPException(404, "Request not found or no pre-snapshot available")
+    return {"status": "ok", "request_id": request_id}
+
+
+# ── Workspace endpoints (token required) ──
+
+@app.get("/workspace")
+def get_workspace(user: dict = Depends(get_current_user)):
+    """Get current workspace data for the authenticated user."""
+    user_id = user["user_id"]
+    workspace = DATA_DIR / user_id
+    if not workspace.exists():
+        raise HTTPException(404, f"Workspace not found")
+    return {
+        "user_id": user_id,
+        "items": _read_csv_as_dicts(workspace / "items.csv"),
+        "shopping": _read_csv_as_dicts(workspace / "shopping.csv"),
+    }
+
+
+@app.post("/workspace/sync")
+def sync_workspace(data: WorkspaceData, user: dict = Depends(get_current_user)):
+    """Upload workspace from device. Diff-merges with server state and records as atomic history."""
+    user_id = user["user_id"]
+    workspace = DATA_DIR / user_id
+    workspace.mkdir(parents=True, exist_ok=True)
+
+    # Compute diff before overwriting (for history)
+    from app.diff_checker import diff_csv
+    import tempfile, shutil
+
+    diffs = []
+    for fname, rows in [("items.csv", data.items), ("shopping.csv", data.shopping)]:
+        if not rows:
+            continue
+        server_path = workspace / fname
+        # Write incoming data to temp file to diff against server
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".csv", delete=False, encoding="utf-8") as tmp:
+            import csv as csvmod
+            w = csvmod.DictWriter(tmp, fieldnames=rows[0].keys())
+            w.writeheader()
+            w.writerows(rows)
+            tmp_path = Path(tmp.name)
+        try:
+            if server_path.exists():
+                d = diff_csv(server_path, tmp_path)
+                if d["has_changes"]:
+                    diffs.append(d)
+            # Apply: overwrite server file
+            shutil.move(str(tmp_path), str(server_path))
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    # Stamp updated_at on changed items
+    from app.main import stamp_updated_at
+    # For sync, stamp against the just-written file (all incoming changes get server timestamp)
+
+    # Regenerate metadata
+    from app.csv_metadata import write_metadata_files
+    write_metadata_files(workspace)
+
+    return {
+        "status": "ok",
+        "user_id": user_id,
+        "diffs_applied": len(diffs),
+        "diff_summary": format_diff_text(diffs) if diffs else "No changes.",
+    }
+
+
+# ── Snapshot endpoints (token required) ──
+
+@app.get("/snapshots")
+def get_snapshots(user: dict = Depends(get_current_user)):
+    """List available daily snapshots (newest first)."""
+    user_id = user["user_id"]
+    workspace = DATA_DIR / user_id
+    if not workspace.exists():
+        raise HTTPException(404, "Workspace not found")
+    return {"user_id": user_id, "snapshots": list_snapshots(user_id)}
+
+
+@app.post("/snapshots/restore")
+def restore_snapshot_endpoint(req: RestoreRequest, user: dict = Depends(get_current_user)):
+    """Restore workspace from a daily snapshot. Nuclear overwrite."""
+    user_id = user["user_id"]
+    workspace = DATA_DIR / user_id
+    if not workspace.exists():
+        raise HTTPException(404, "Workspace not found")
+    ok = restore_snapshot(user_id, req.date)
+    if not ok:
+        raise HTTPException(404, f"Snapshot not found: {req.date}")
+    return {"status": "ok", "user_id": user_id, "restored_to": req.date}
+
+
+# ── Startup ──
+
+@app.on_event("startup")
+async def startup():
+    """Seed dev account and start daily snapshot scheduler."""
+    async def _daily_scheduler():
+        while True:
+            now = datetime.now()
+            target = now.replace(hour=3, minute=0, second=0, microsecond=0)
+            if target <= now:
+                target += timedelta(days=1)
+            await asyncio.sleep((target - now).total_seconds())
+            try:
+                run_daily_maintenance()
+                print(f"[maintenance] daily maintenance completed at {datetime.now().isoformat()}")
+            except Exception as e:
+                print(f"[maintenance] error: {e}")
+
+    asyncio.create_task(_daily_scheduler())

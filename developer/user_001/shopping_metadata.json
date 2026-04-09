@@ -1,0 +1,24 @@
+{
+  "name": {
+    "all_unique_item_names": [
+      "咖啡滤纸",
+      "鸡蛋",
+      "酸奶",
+      "牛肉",
+      "洗洁精",
+      "香蕉"
+    ]
+  },
+  "shopping_qty": {
+    "min": 1,
+    "max": 1000
+  },
+  "unit": {
+    "all_unique_categories": [
+      "个",
+      "盒",
+      "克",
+      "瓶"
+    ]
+  }
+}
