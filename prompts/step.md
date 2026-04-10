@@ -22,7 +22,7 @@ PREVIOUS STEPS LOG (stdout and results from earlier steps, use this to inform yo
 # RULES (Reminders)
 
 - items.csv: never delete rows. "delete" = set quantity to 0. Do NOT set updated_at yourself — the orchestrator handles it.
-- shopping.csv: rows CAN be deleted entirely. "remove from shopping list" = delete the row.
+- shopping.csv: never delete rows. "remove from shopping list" = set shopping_qty to 0. Do NOT set updated_at yourself — the orchestrator handles it.
 - tags in items.csv: pipe-separated (|). To add a tag, append. To remove, filter out.
 - For query steps: read the data, print structured results to stdout (e.g. "item: qty" pairs). Do NOT modify CSVs. Your stdout will be logged and passed to subsequent steps, so print info that downstream steps can act on.
 - ALWAYS validate before mutating: check if the target item exists, check if quantities make sense. If the operation cannot be fulfilled (item not found, insufficient stock, etc.), print a clear error message explaining why, and do NOT modify the CSV. Exit with code 0 — this is not a crash, it's a valid "cannot do this" response.

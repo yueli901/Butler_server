@@ -7,7 +7,7 @@ Review this plan against the original user request. Apply the INTENT RULES from 
 2. Is the type correct (execute/noop)?
 3. Are quantities and units correct (after any self-corrections)?
 4. Is mode correct? "add" / bare mention = add to existing. "set to" = set.
-5. Shopping list: "add to shopping list" = append/update shopping.csv. "remove from shopping list" = delete row from shopping.csv.
+5. Shopping list: "add to shopping list" = append/update shopping.csv. "remove from shopping list" = set shopping_qty to 0 (do not delete row).
 6. Are there extra actions not asked for?
 7. Is each step description a clear, unambiguous sentence?
 8. If the request needs data the metadata may not cover, is there a query step before the mutation step?

@@ -5,7 +5,12 @@ cd "$(dirname "$0")/.."
 
 # Create a temp input dir with CSVs + a task.py
 TMPDIR=$(mktemp -d)
-cp test_input/items.csv "$TMPDIR/"
+
+cat > "$TMPDIR/items.csv" << 'CSVEOF'
+name,quantity,unit,location,expiry_date,low_stock_threshold,category,tags,updated_at,notes
+胖大海,80,克,橱柜,,20,中药,,2026-04-10 09:00:00,
+燕麦奶,6,瓶,冰箱,,2,饮品,,2026-04-10 09:00:00,
+CSVEOF
 
 cat > "$TMPDIR/task.py" << 'PYEOF'
 import csv, json

@@ -18,8 +18,8 @@ def write_csv(path: Path, rows, fieldnames):
         w.writerows(rows)
 
 
-ITEM_FIELDS = ["name", "quantity", "unit", "location", "expiry_date", "low_stock_threshold", "category", "tags", "updated_at", "notes"]
-SHOPPING_FIELDS = ["name", "shopping_qty", "unit"]
+ITEM_FIELDS = ["name", "quantity", "unit", "location", "expiry_date", "low_stock_threshold", "category", "tags", "updated_at", "notes", "_version"]
+SHOPPING_FIELDS = ["name", "shopping_qty", "unit", "updated_at", "_version"]
 
 ITEMS = [
     {"name": "燕麦奶", "quantity": "6", "unit": "瓶", "location": "冰箱", "expiry_date": "2026-04-20", "low_stock_threshold": "2", "category": "饮品", "tags": "", "notes": ""},
@@ -64,11 +64,15 @@ def main():
     now = "2026-04-07 09:00:00"
     for item in ITEMS:
         item.setdefault("updated_at", now)
+        item.setdefault("_version", "1")
     # Inactive item has older timestamp
     for item in ITEMS:
         if item["quantity"] == "0" and item["name"] == "牛肉":
             item["updated_at"] = "2026-03-20 10:00:00"
     write_csv(DATA_DIR / "items.csv", ITEMS, ITEM_FIELDS)
+    for row in SHOPPING:
+        row.setdefault("updated_at", now)
+        row.setdefault("_version", "1")
     write_csv(DATA_DIR / "shopping.csv", SHOPPING, SHOPPING_FIELDS)
     # Remove legacy files
     for legacy in ["templates.csv", "categories.csv", "category_assignments.csv", "tags.csv", "tag_assignments.csv"]:

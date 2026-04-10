@@ -15,7 +15,7 @@ User request (voice/text from app)
       → If error → retry with full context  (up to 3 attempts)
       → Apply changes to working copy
   → Stamp updated_at (deterministic)
-  → Diff + apply to user workspace
+  → Diff + apply to target workspace
   → Compose message                         (LLM — clean user-facing summary)
   → Return to app
 ```
@@ -31,8 +31,9 @@ User request (voice/text from app)
 │                           Docker sandbox      │
 │                           (ephemeral, no net)  │
 │                                               │
-│  Data: data/<user_id>/items.csv, shopping.csv │
-│  Snapshots: data/<user_id>/snapshots/         │
+│  Data: data/workspaces/<ws_id>/items.csv      │
+│        data/workspaces/<ws_id>/shopping.csv   │
+│  Snapshots: data/workspaces/<ws_id>/snapshots/│
 │  Requests: runtime/requests/<id>/             │
 └───────────────────────────────────────────────┘
 ```
@@ -56,25 +57,29 @@ uvicorn server.api:app --host 0.0.0.0 --port 8000
 ## API
 
 **Auth (no token required):**
-- `POST /auth/register` — `{email, password, name}` → `{user_id, token}`
+- `POST /auth/register` — `{email, password, name}` (creates unverified account)
+- `POST /auth/verify` — `{email, code}` → `{user_id, token}`
 - `POST /auth/login` — `{email, password}` → `{user_id, token}`
 
 **Endpoints (Bearer token required):**
-- `POST /request` — submit agent request
+- `GET /workspaces` — list workspaces current user can access
+- `POST /workspaces` — create workspace
+- `POST /workspaces/join` — join via invite code
+- `POST /request` — submit agent request to a workspace (`workspace_id` required)
 - `GET /request/{id}` — poll status
-- `POST /request/{id}/undo` — restore pre-request state
-- `GET /workspace` — get items + shopping data
-- `POST /workspace/sync` — push workspace from device
-- `GET /snapshots` — list daily backups
-- `POST /snapshots/restore` — restore from backup
+- `POST /request/{id}/undo` — restore pre-request snapshot (workspace permission required)
+- `GET /workspaces/{workspace_id}/data` — get items + shopping data
+- `POST /workspaces/{workspace_id}/sync` — push workspace snapshot from device
+- `GET /workspaces/{workspace_id}/snapshots` — list daily backups
+- `POST /workspaces/{workspace_id}/snapshots/restore` — restore from backup
 
 ## Data
 
-Per user, two CSVs:
+Per workspace, two CSVs:
 - `items.csv` — inventory (name, quantity, unit, location, expiry, threshold, category, tags, updated_at, notes)
-- `shopping.csv` — shopping list (name, shopping_qty, unit)
+- `shopping.csv` — shopping list (name, shopping_qty, unit, updated_at, _version)
 
-Items are never deleted — "delete" sets quantity to 0. Shopping rows can be deleted.
+Items and shopping rows are never deleted — "delete/remove" sets quantity to 0.
 
 Daily snapshots at 03:00, kept 45 days. Each agent request saves a pre-snapshot for atomic undo.
 
@@ -85,7 +90,7 @@ Daily snapshots at 03:00, kept 45 days. Each agent request saves a pre-snapshot 
 ├── app/            Orchestrator, agent interface, sandbox runner, metadata
 ├── prompts/        LLM prompts (context.md shared across all stages)
 ├── sandbox/        Dockerfile + entry script
-├── data/           User workspaces (gitignored)
+├── data/           Workspace data + user auth store (gitignored)
 ├── runtime/        Per-request execution records (gitignored)
 └── developer/      Test data, workflow docs, audit samples
 ```

@@ -1,7 +1,7 @@
 """Snapshot manager — daily backups and restore operations.
 
 Snapshot layout:
-  data/<user_id>/snapshots/YYYY-MM-DD/
+  data/workspaces/<workspace_id>/snapshots/YYYY-MM-DD/
     items.csv
     shopping.csv
 
@@ -14,7 +14,7 @@ Undo layout (per request):
 from __future__ import annotations
 
 import shutil
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from pathlib import Path
 from typing import List
 
@@ -24,31 +24,86 @@ from .config import DATA_DIR, REQUESTS_DIR
 SNAPSHOT_RETENTION_DAYS = 45
 
 
+# ── Workspace path helpers ──
+
+def _resolve_workspace_dir(workspace_ref: str) -> Path:
+    """Resolve a workspace reference to an on-disk directory.
+
+    Supported refs:
+    - "ws_xxx"                  -> data/workspaces/ws_xxx (preferred)
+    - "workspaces/ws_xxx"       -> data/workspaces/ws_xxx
+    - legacy "user_xxx"         -> data/user_xxx
+    """
+    ref = (workspace_ref or "").strip()
+    if not ref:
+        return DATA_DIR / ref
+
+    candidates: list[Path] = []
+    if "/" in ref:
+        candidates.append(DATA_DIR / ref)
+    candidates.append(DATA_DIR / "workspaces" / ref)
+    candidates.append(DATA_DIR / ref)
+
+    for c in candidates:
+        if c.exists():
+            return c
+    return candidates[0]
+
+
+def _iter_managed_workspace_refs() -> list[str]:
+    """List all managed workspace refs for daily maintenance."""
+    refs: list[str] = []
+    if not DATA_DIR.exists():
+        return refs
+
+    # New-style shared workspaces: data/workspaces/<workspace_id>/
+    ws_root = DATA_DIR / "workspaces"
+    if ws_root.exists():
+        for ws_dir in sorted(ws_root.iterdir()):
+            if not ws_dir.is_dir() or ws_dir.name.startswith("."):
+                continue
+            if not (ws_dir / "items.csv").exists():
+                continue
+            refs.append(f"workspaces/{ws_dir.name}")
+
+    # Legacy per-user workspaces: data/<user_id>/
+    for d in sorted(DATA_DIR.iterdir()):
+        if not d.is_dir() or d.name.startswith("."):
+            continue
+        if d.name == "workspaces":
+            continue
+        if not (d / "items.csv").exists():
+            continue
+        refs.append(d.name)
+
+    return refs
+
+
 # ── Daily snapshots ──
 
-def create_daily_snapshot(user_id: str) -> Path | None:
-    """Create today's snapshot for a user. Returns snapshot dir or None if no data."""
-    user_dir = DATA_DIR / user_id
-    if not user_dir.exists():
+def create_daily_snapshot(workspace_ref: str) -> Path | None:
+    """Create today's snapshot for a workspace ref. Returns snapshot dir or None if no data."""
+    workspace_dir = _resolve_workspace_dir(workspace_ref)
+    if not workspace_dir.exists():
         return None
 
     today = date.today().isoformat()
-    snapshot_dir = user_dir / "snapshots" / today
+    snapshot_dir = workspace_dir / "snapshots" / today
 
     # Skip if today's snapshot already exists
     if snapshot_dir.exists():
         return snapshot_dir
 
     snapshot_dir.mkdir(parents=True, exist_ok=True)
-    for csv_file in user_dir.glob("*.csv"):
+    for csv_file in workspace_dir.glob("*.csv"):
         shutil.copy2(csv_file, snapshot_dir / csv_file.name)
 
     return snapshot_dir
 
 
-def cleanup_old_snapshots(user_id: str):
+def cleanup_old_snapshots(workspace_ref: str):
     """Remove snapshots older than SNAPSHOT_RETENTION_DAYS."""
-    snapshots_dir = DATA_DIR / user_id / "snapshots"
+    snapshots_dir = _resolve_workspace_dir(workspace_ref) / "snapshots"
     if not snapshots_dir.exists():
         return
 
@@ -65,24 +120,18 @@ def cleanup_old_snapshots(user_id: str):
 
 
 def run_daily_snapshots():
-    """Create daily snapshot and cleanup for ALL users."""
-    if not DATA_DIR.exists():
-        return
-
-    for user_dir in sorted(DATA_DIR.iterdir()):
-        if not user_dir.is_dir():
-            continue
-        user_id = user_dir.name
-        create_daily_snapshot(user_id)
-        cleanup_old_snapshots(user_id)
-        print(f"  [snapshot] {user_id}: daily snapshot done")
+    """Create daily snapshot and cleanup for all managed workspaces."""
+    for workspace_ref in _iter_managed_workspace_refs():
+        create_daily_snapshot(workspace_ref)
+        cleanup_old_snapshots(workspace_ref)
+        print(f"  [snapshot] {workspace_ref}: daily snapshot done")
 
 
 # ── List snapshots ──
 
-def list_snapshots(user_id: str) -> List[str]:
-    """Return sorted list of available snapshot dates (YYYY-MM-DD) for a user."""
-    snapshots_dir = DATA_DIR / user_id / "snapshots"
+def list_snapshots(workspace_ref: str) -> List[str]:
+    """Return sorted list of available snapshot dates (YYYY-MM-DD) for a workspace ref."""
+    snapshots_dir = _resolve_workspace_dir(workspace_ref) / "snapshots"
     if not snapshots_dir.exists():
         return []
 
@@ -99,19 +148,19 @@ def list_snapshots(user_id: str) -> List[str]:
 
 # ── Restore from daily snapshot ──
 
-def restore_snapshot(user_id: str, snapshot_date: str) -> bool:
-    """Restore user workspace from a daily snapshot. Nuclear overwrite."""
-    snapshot_dir = DATA_DIR / user_id / "snapshots" / snapshot_date
+def restore_snapshot(workspace_ref: str, snapshot_date: str) -> bool:
+    """Restore workspace from a daily snapshot. Nuclear overwrite."""
+    workspace_dir = _resolve_workspace_dir(workspace_ref)
+    snapshot_dir = workspace_dir / "snapshots" / snapshot_date
     if not snapshot_dir.exists():
         return False
 
-    user_dir = DATA_DIR / user_id
     for csv_file in snapshot_dir.glob("*.csv"):
-        shutil.copy2(csv_file, user_dir / csv_file.name)
+        shutil.copy2(csv_file, workspace_dir / csv_file.name)
 
     # Regenerate metadata after restore
     from .csv_metadata import write_metadata_files
-    write_metadata_files(user_dir)
+    write_metadata_files(workspace_dir)
 
     return True
 
@@ -145,17 +194,17 @@ def undo_request(request_id: str) -> bool:
     if not user_id:
         return False
 
-    user_dir = DATA_DIR / user_id
-    if not user_dir.exists():
+    workspace_dir = _resolve_workspace_dir(user_id)
+    if not workspace_dir.exists():
         return False
 
     # Nuclear overwrite
     for csv_file in pre_snapshot.glob("*.csv"):
-        shutil.copy2(csv_file, user_dir / csv_file.name)
+        shutil.copy2(csv_file, workspace_dir / csv_file.name)
 
     # Regenerate metadata after undo
     from .csv_metadata import write_metadata_files
-    write_metadata_files(user_dir)
+    write_metadata_files(workspace_dir)
 
     return True
 
@@ -175,12 +224,12 @@ def _find_request_dir(request_id: str) -> Path | None:
 
 # ── Auto-tagging ──
 
-def auto_tag_items(user_id: str):
+def auto_tag_items(workspace_ref: str):
     """Stamp low_stock, expired, near_expiry tags on items.csv based on current data."""
     import csv
     from datetime import timedelta
 
-    items_path = DATA_DIR / user_id / "items.csv"
+    items_path = _resolve_workspace_dir(workspace_ref) / "items.csv"
     if not items_path.exists():
         return
 
@@ -242,20 +291,12 @@ def auto_tag_items(user_id: str):
 
 
 def run_daily_maintenance():
-    """Run daily snapshots + auto-tagging for ALL users."""
-    if not DATA_DIR.exists():
-        return
-
-    for user_dir in sorted(DATA_DIR.iterdir()):
-        if not user_dir.is_dir() or user_dir.name.startswith("."):
-            continue
-        user_id = user_dir.name
-        if not (user_dir / "items.csv").exists():
-            continue
-        create_daily_snapshot(user_id)
-        cleanup_old_snapshots(user_id)
-        auto_tag_items(user_id)
-        print(f"  [maintenance] {user_id}: snapshot + auto-tag done")
+    """Run daily snapshots + auto-tagging for all managed workspaces."""
+    for workspace_ref in _iter_managed_workspace_refs():
+        create_daily_snapshot(workspace_ref)
+        cleanup_old_snapshots(workspace_ref)
+        auto_tag_items(workspace_ref)
+        print(f"  [maintenance] {workspace_ref}: snapshot + auto-tag done")
 
 
 # ── CLI ──
@@ -273,5 +314,5 @@ if __name__ == "__main__":
     else:
         print("Usage:")
         print("  python -m app.snapshot_manager daily")
-        print("  python -m app.snapshot_manager list <user_id>")
-        print("  python -m app.snapshot_manager restore <user_id> <YYYY-MM-DD>")
+        print("  python -m app.snapshot_manager list <workspace_ref>")
+        print("  python -m app.snapshot_manager restore <workspace_ref> <YYYY-MM-DD>")

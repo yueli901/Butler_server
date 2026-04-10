@@ -21,8 +21,10 @@ Columns of `items.csv` (in order):
 Columns of `shopping.csv` (in order):
 
 - `name`: [string] product name, unique identifier
-- `shopping_qty`: [numeric] amount to buy, must be > 0
+- `shopping_qty`: [numeric] amount to buy. 0 = not currently needed, but item is kept for history/preference
 - `unit`: same as in `items.csv`
+- `updated_at`: [datetime (YYYY-MM-DD HH:MM:SS)] last modification timestamp
+- `_version`: [integer] row version for sync conflict detection
 
 # INTENT RULES
 
@@ -41,7 +43,7 @@ Columns of `shopping.csv` (in order):
 ## For `shopping.csv`
 
 - "add to shopping list" / "need to buy": If item doesn't exist, append row with the name, shopping_qty and unit. Use your knowledge, request context, and metadata to fill in common and reasonable values for shopping_qty and unit if not specified. If items exist already, skip if no quantity specified; add the quantity on top if quantity specified.
-- "remove X from shopping list" = remove that row entirely from this csv
+- "remove X from shopping list" = set shopping_qty to 0. NEVER delete the row.
 - "show shopping list" / "what do I need to buy" = query: print items where shopping_qty > 0
 
 # EXECUTION MODEL

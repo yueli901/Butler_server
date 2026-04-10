@@ -180,13 +180,13 @@ def _init_workspace(user_id: str):
     items_path = ws / "items.csv"
     if not items_path.exists():
         items_path.write_text(
-            "name,quantity,unit,location,expiry_date,low_stock_threshold,category,tags,updated_at,notes\n",
+            "name,quantity,unit,location,expiry_date,low_stock_threshold,category,tags,updated_at,notes,_version\n",
             encoding="utf-8")
 
     shopping_path = ws / "shopping.csv"
     if not shopping_path.exists():
         shopping_path.write_text(
-            "name,shopping_qty,unit\n",
+            "name,shopping_qty,unit,updated_at,_version\n",
             encoding="utf-8")
 
     from .csv_metadata import write_metadata_files

@@ -54,6 +54,7 @@ Track how fast items deplete based on quantity changes over time. Estimate consu
 
 #### P1: Periodic consumption rules
 User sets "coffee beans: -13g/day". Server applies at daily snapshot. Frontend shows projected depletion date + auto low-stock warnings.
+Keep `DailyInventoryReminderScheduler` code path for now (do not remove). TODO for implementation phase: add explicit periodic-consumption column(s) to shared workspace schema/CSV, sync it end-to-end, and run daily subtraction from that source of truth.
 
 #### P1: Expiry intelligence — "eat this first"
 Sort/highlight by urgency: items expiring soonest shown first or badged. Not just dates — actionable priority.

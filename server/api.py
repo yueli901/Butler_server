@@ -37,7 +37,7 @@ from pydantic import BaseModel
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app.config import DATA_DIR, REQUESTS_DIR, DEFAULT_LANGUAGE
+from app.config import REQUESTS_DIR, DEFAULT_LANGUAGE
 from app.main import run as run_agent
 from app.diff_checker import format_diff_text
 from app.snapshot_manager import (undo_request, list_snapshots, restore_snapshot,
@@ -48,7 +48,7 @@ from app.user_store import (register as user_register, login as user_login,
                              reset_password)
 from app.transcriber import transcribe as whisper_transcribe
 from app.workspace_store import (
-    create_workspace, list_user_workspaces, get_workspace, rename_workspace,
+    create_workspace, list_user_workspaces, rename_workspace,
     delete_workspace, leave_workspace, remove_member, get_workspace_dir,
     check_permission, create_invite, accept_invite, get_members,
 )
@@ -495,7 +495,7 @@ def submit_request(req: AgentRequest, background_tasks: BackgroundTasks,
 
     entry = {
         "request_id": request_id,
-        "user_id": user_id,
+        "user_id": user["user_id"],
         "request_text": req.request_text,
         "language": req.language,
         "status": "queued",
@@ -612,6 +612,21 @@ def list_requests(limit: int = 20, user: dict = Depends(get_current_user)):
 @app.post("/request/{request_id}/undo")
 def undo_request_endpoint(request_id: str, user: dict = Depends(get_current_user)):
     """Undo a completed request. Nuclear overwrite."""
+    req_dir = REQUESTS_DIR / request_id
+    req_json = req_dir / "request.json"
+    if not req_json.exists():
+        raise HTTPException(404, "Request not found")
+    try:
+        req_meta = json.loads(req_json.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        raise HTTPException(500, "Corrupted request metadata")
+
+    workspace_id = str(req_meta.get("user", "")).strip()
+    if not workspace_id:
+        raise HTTPException(500, "Missing workspace in request metadata")
+    if not check_permission(workspace_id, user["user_id"], "edit"):
+        raise HTTPException(403, "No edit permission for this workspace")
+
     ok = undo_request(request_id)
     if not ok:
         raise HTTPException(404, "Request not found or no pre-snapshot available")
@@ -640,12 +655,16 @@ def api_sync_workspace_data(workspace_id: str, data: WorkspaceData,
                             user: dict = Depends(get_current_user)):
     """Upload workspace data. Version-based conflict detection per row.
 
-    For each item row:
+    For each item/shopping row:
     - Client sends _version it read. Server compares with current _version.
     - Same version → client change accepted, version incremented.
     - Client version < server version → CONFLICT. Server keeps its version.
       Client's change is logged to conflict_log.jsonl for user review.
     - New item (not on server) → accepted, version set to 1.
+
+    Shopping soft-delete semantics:
+    - "remove from shopping" means shopping_qty = 0 (row retained).
+    - Missing shopping rows in client payload are preserved (no implicit delete by omission).
     """
     if not check_permission(workspace_id, user["user_id"], "edit"):
         raise HTTPException(403, "No edit permission")
@@ -659,6 +678,27 @@ def api_sync_workspace_data(workspace_id: str, data: WorkspaceData,
     accepted = 0
     conflicts = []
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    def _parse_version(raw: str | int | None) -> int:
+        try:
+            return int(raw or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _collect_fieldnames(rows: list[dict], preferred: list[str]) -> list[str]:
+        """Stable union of known columns + any extras present in rows."""
+        seen = set()
+        out: list[str] = []
+        for k in preferred:
+            if k not in seen:
+                out.append(k)
+                seen.add(k)
+        for row in rows:
+            for k in row.keys():
+                if k not in seen:
+                    out.append(k)
+                    seen.add(k)
+        return out
 
     with WorkspaceLock(ws_dir):
         if data.items:
@@ -679,8 +719,8 @@ def api_sync_workspace_data(workspace_id: str, data: WorkspaceData,
                     merged[name] = incoming_row
                     accepted += 1
                 else:
-                    client_ver = int(incoming_row.get("_version", "0") or "0")
-                    server_ver = int(server_row.get("_version", "0") or "0")
+                    client_ver = _parse_version(incoming_row.get("_version", "0"))
+                    server_ver = _parse_version(server_row.get("_version", "0"))
 
                     if client_ver >= server_ver:
                         # Client is up-to-date or newer — accept change
@@ -692,6 +732,7 @@ def api_sync_workspace_data(workspace_id: str, data: WorkspaceData,
                         # CONFLICT: server has newer version
                         # Server wins, but log the client's rejected change
                         conflicts.append({
+                            "table": "items",
                             "item": name,
                             "client_version": client_ver,
                             "server_version": server_ver,
@@ -702,21 +743,70 @@ def api_sync_workspace_data(workspace_id: str, data: WorkspaceData,
             # Write merged items
             merged_rows = list(merged.values())
             if merged_rows:
-                fieldnames = list(merged_rows[0].keys())
-                if "_version" not in fieldnames:
-                    fieldnames.append("_version")
+                fieldnames = _collect_fieldnames(
+                    merged_rows,
+                    ["name", "quantity", "unit", "location", "expiry_date",
+                     "low_stock_threshold", "category", "tags", "updated_at",
+                     "notes", "_version"],
+                )
                 with open(server_path, "w", newline="", encoding="utf-8") as f:
                     w = csvmod.DictWriter(f, fieldnames=fieldnames)
                     w.writeheader()
                     w.writerows(merged_rows)
 
-        # Shopping: client wins (no versioning)
-        if data.shopping:
+        # Shopping: row-level version conflict handling, same as items.
+        # Missing rows in client payload are preserved (no implicit deletions).
+        if data.shopping is not None:
             server_path = ws_dir / "shopping.csv"
-            with open(server_path, "w", newline="", encoding="utf-8") as f:
-                w = csvmod.DictWriter(f, fieldnames=data.shopping[0].keys())
-                w.writeheader()
-                w.writerows(data.shopping)
+            server_rows = read_csv_rows(server_path) if server_path.exists() else []
+            server_by_name = {r.get("name", ""): r for r in server_rows if r.get("name")}
+            incoming_by_name = {r.get("name", ""): r for r in data.shopping if r.get("name")}
+
+            merged = dict(server_by_name)
+
+            for name, incoming_row in incoming_by_name.items():
+                server_row = server_by_name.get(name)
+
+                if not server_row:
+                    incoming_row["_version"] = "1"
+                    incoming_row["updated_at"] = now
+                    merged[name] = incoming_row
+                    accepted += 1
+                else:
+                    client_ver = _parse_version(incoming_row.get("_version", "0"))
+                    server_ver = _parse_version(server_row.get("_version", "0"))
+
+                    if client_ver >= server_ver:
+                        incoming_row["_version"] = str(server_ver + 1)
+                        incoming_row["updated_at"] = now
+                        merged[name] = incoming_row
+                        accepted += 1
+                    else:
+                        conflicts.append({
+                            "table": "shopping",
+                            "item": name,
+                            "client_version": client_ver,
+                            "server_version": server_ver,
+                            "client_wanted": {k: v for k, v in incoming_row.items() if k not in ("_version", "updated_at")},
+                            "server_kept": {k: v for k, v in server_row.items() if k not in ("_version", "updated_at")},
+                        })
+                        merged[name] = server_row
+
+            merged_rows = list(merged.values())
+            if merged_rows:
+                fieldnames = _collect_fieldnames(
+                    merged_rows,
+                    ["name", "shopping_qty", "unit", "updated_at", "_version"],
+                )
+                with open(server_path, "w", newline="", encoding="utf-8") as f:
+                    w = csvmod.DictWriter(f, fieldnames=fieldnames)
+                    w.writeheader()
+                    w.writerows(merged_rows)
+            else:
+                # Keep file present with headers after full clear.
+                with open(server_path, "w", newline="", encoding="utf-8") as f:
+                    w = csvmod.DictWriter(f, fieldnames=["name", "shopping_qty", "unit", "updated_at", "_version"])
+                    w.writeheader()
 
     # Log conflicts to workspace conflict log
     if conflicts:
@@ -740,8 +830,9 @@ def api_sync_workspace_data(workspace_id: str, data: WorkspaceData,
         "accepted": accepted,
         "conflicts": [
             {"item": c["item"],
-             "your_change": c["client_wanted"].get("quantity", "?"),
-             "server_value": c["server_kept"].get("quantity", "?")}
+             "table": c.get("table", "items"),
+             "your_change": c["client_wanted"].get("quantity", c["client_wanted"].get("shopping_qty", "?")),
+             "server_value": c["server_kept"].get("quantity", c["server_kept"].get("shopping_qty", "?"))}
             for c in conflicts
         ],
     }
@@ -782,7 +873,7 @@ def api_restore_snapshot(workspace_id: str, req: RestoreRequest,
     ok = restore_snapshot(f"workspaces/{workspace_id}", req.date)
     if not ok:
         raise HTTPException(404, f"Snapshot not found: {req.date}")
-    return {"status": "ok", "user_id": user_id, "restored_to": req.date}
+    return {"status": "ok", "workspace_id": workspace_id, "restored_to": req.date}
 
 
 # ── Startup ──

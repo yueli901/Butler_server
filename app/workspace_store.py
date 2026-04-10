@@ -53,7 +53,7 @@ def _init_workspace_data(workspace_id: str):
 
     shopping = d / "shopping.csv"
     if not shopping.exists():
-        shopping.write_text("name,shopping_qty,unit\n", encoding="utf-8")
+        shopping.write_text("name,shopping_qty,unit,updated_at,_version\n", encoding="utf-8")
 
     from .csv_metadata import write_metadata_files
     write_metadata_files(d)

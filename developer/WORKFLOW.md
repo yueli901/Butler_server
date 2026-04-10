@@ -8,12 +8,12 @@ init → plan → review plan → execute loop (adaptive) → stamp updated_at �
 
 ## Data Files
 
-Per user at `data/<user_id>/`:
+Per workspace at `data/workspaces/<workspace_id>/`:
 
 | File | Columns | Notes |
 |---|---|---|
 | `items.csv` | name, quantity, unit, location, expiry_date, low_stock_threshold, category, tags, updated_at, notes | Rows never deleted; "delete" = qty 0 |
-| `shopping.csv` | name, shopping_qty, unit | Rows CAN be deleted |
+| `shopping.csv` | name, shopping_qty, unit, updated_at, _version | Rows never deleted; "remove" = shopping_qty 0 |
 | `items_metadata.json` | Generated summary of items.csv | Regenerated after every step |
 | `shopping_metadata.json` | Generated summary of shopping.csv | Regenerated after every step |
 
@@ -163,7 +163,7 @@ Check:
 2. Is the type correct (execute/noop)?
 3. Are quantities and units correct (after any self-corrections)?
 4. Is mode correct? "add" / bare mention = add to existing. "set to" = set.
-5. Shopping list: "add to shopping list" = append/update shopping.csv. "remove from shopping list" = delete row from shopping.csv.
+5. Shopping list: "add to shopping list" = append/update shopping.csv. "remove from shopping list" = set shopping_qty to 0 (no row deletion).
 6. Are there extra actions not asked for?
 7. Is each step description a clear, unambiguous sentence?
 8. If the request needs data the metadata may not cover, is there a query step before the mutation step?
@@ -234,9 +234,9 @@ messages = [
 After execute loop ends, check `all_done` = every step has status `"done"`.
 
 **If all_done:**
-1. **Stamp updated_at:** Compare original user workspace items.csv vs working copy row-by-row. Changed rows get `updated_at` = server timestamp.
+1. **Stamp updated_at:** Compare original workspace `items.csv` vs working copy row-by-row. Changed rows get `updated_at` = server timestamp.
 2. **Aggregate diff:** `diff_run(user_workspace, working_ws)` → structured diff.
-3. **Apply:** If `NOT dry_run AND has_diffs` → copy CSVs to user workspace, regenerate metadata.
+3. **Apply:** If `NOT dry_run AND has_diffs` → copy CSVs to workspace, regenerate metadata.
 
 **If any step failed:** Skip stamp, diff, and apply entirely. Nothing changes in user data.
 
@@ -272,7 +272,7 @@ Saved to `result.json`:
 ```json
 {
   "request": "<original request>",
-  "user": "<user_id>",
+  "user": "<workspace_id>",
   "all_steps_done": true,
   "applied": true,
   "plan": {"type": "execute", "steps": [...]},
@@ -302,17 +302,16 @@ Saved to `result.json`:
 
 ## Authentication
 
-Token-based auth via `app/user_store.py`. Users stored in `data/users.json`.
+Token-based auth via `app/user_store.py`. Users are identity records; data lives in workspaces.
 
 ```
-POST /auth/register   → {"email", "password", "name"} → {"user_id", "email", "name", "token"}
+POST /auth/register   → {"email", "password", "name"} → {"email", "needs_verification": true}
+POST /auth/verify     → {"email", "code"}             → {"user_id", "email", "name", "token"}
 POST /auth/login      → {"email", "password"}         → {"user_id", "email", "name", "token"}
 GET  /auth/me         → (Bearer token)                → {"user_id", "email", "name"}
 ```
 
-All other endpoints require `Authorization: Bearer <token>` header. The server derives `user_id` from the token — no more `user_id` in request bodies or URL paths.
-
-On registration, the server creates the user workspace with empty `items.csv` and `shopping.csv` (headers only).
+All other endpoints require `Authorization: Bearer <token>` header. Workspace-scoped endpoints require an explicit `workspace_id` in the URL or body.
 
 Password hashing: PBKDF2-SHA256, 600k iterations, 32-byte random salt. Tokens: `secrets.token_urlsafe(32)`, rotated on each login.
 
@@ -322,32 +321,33 @@ Password hashing: PBKDF2-SHA256, 600k iterations, 32-byte random salt. Tokens: `
 
 ### Per-request undo
 
-Before the execute loop, `main.py` saves a copy of the user workspace to `runtime/requests/<id>/pre_snapshot/`. The undo API restores from this snapshot.
+Before the execute loop, `main.py` saves a copy of the target workspace to `runtime/requests/<id>/pre_snapshot/`. The undo API restores from this snapshot.
 
 ```
 POST /request/<request_id>/undo
 ```
 
-Nuclear overwrite: copies `pre_snapshot/*.csv` back to `data/<user_id>/`, regenerates metadata. Frontend shows an "Undo" button on completed tasks that had changes.
+Nuclear overwrite: copies `pre_snapshot/*.csv` back to the original workspace directory (typically `data/workspaces/<workspace_id>/`), then regenerates metadata. Frontend shows an "Undo" button on completed tasks that had changes.
 
 ### Daily snapshots
 
-At 03:00 server time daily, a background scheduler runs `snapshot_manager.run_daily_snapshots()`:
+At 03:00 server time daily, a background scheduler runs `snapshot_manager.run_daily_maintenance()`:
 
-1. For each user in `data/`, copies `*.csv` to `data/<user_id>/snapshots/YYYY-MM-DD/`
+1. For each managed workspace, copies `*.csv` to `<workspace_dir>/snapshots/YYYY-MM-DD/`
 2. Deletes snapshots older than 45 days
+3. Auto-tags `low_stock/expired/near_expiry` in `items.csv`
 
 ```
-GET  /snapshots           → {"snapshots": ["2026-04-09", "2026-04-08", ...]}  (Bearer token)
-POST /snapshots/restore   → body: {"date": "YYYY-MM-DD"}                     (Bearer token)
+GET  /workspaces/{workspace_id}/snapshots          → {"snapshots": ["2026-04-09", ...]}  (Bearer token)
+POST /workspaces/{workspace_id}/snapshots/restore  → body: {"date": "YYYY-MM-DD"}         (Bearer token)
 ```
 
-Restore is nuclear overwrite: replaces all CSVs in user workspace with the snapshot. Frontend: Settings → Restore Backup → pick a date.
+Restore is nuclear overwrite: replaces all CSVs in the workspace with the snapshot. Frontend: Settings → Restore Backup → pick a date.
 
 ### Snapshot layout
 
 ```
-data/<user_id>/
+data/workspaces/<workspace_id>/
 ├── items.csv
 ├── shopping.csv
 ├── items_metadata.json
@@ -371,8 +371,8 @@ python3 app/test_scenarios.py
 python3 app/generate_test_data.py
 python3 app/csv_metadata.py [workspace_dir]
 python3 -m app.snapshot_manager daily             # manual daily snapshot
-python3 -m app.snapshot_manager list user_001     # list snapshots
-python3 -m app.snapshot_manager restore user_001 2026-04-08  # manual restore
+python3 -m app.snapshot_manager list workspaces/ws_12345678
+python3 -m app.snapshot_manager restore workspaces/ws_12345678 2026-04-08
 cd sandbox && ./build.sh
 uvicorn server.api:app --reload
 ```
