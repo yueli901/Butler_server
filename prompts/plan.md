@@ -9,7 +9,7 @@ Given the user request and data metadata below, decompose the request into steps
 ```json
 {{
   "type": "execute" | "noop",
-  "intent": "plain-language comprehensive interpretation of what the user wants done",
+  "intent": "plain-language comprehensive interpretation of what the user wants done, MUST be in the language specified by 'Reply in' above",
   "steps": [
     {{
       "id": 1,
