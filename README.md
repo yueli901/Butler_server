@@ -67,7 +67,7 @@ uvicorn server.api:app --host 0.0.0.0 --port 8000
 - `POST /workspaces/join` — join via invite code
 - `POST /request` — submit agent request to a workspace (`workspace_id` required)
 - `GET /request/{id}` — poll status
-- `POST /request/{id}/undo` — restore pre-request snapshot (workspace permission required)
+- `POST /request/{id}/undo` — restore pre-request snapshot (owner can undo any; creator can undo own; members cannot undo requests older than their join time)
 - `GET /workspaces/{workspace_id}/data` — get items + shopping data
 - `POST /workspaces/{workspace_id}/sync` — push workspace snapshot from device
 - `GET /workspaces/{workspace_id}/snapshots` — list daily backups

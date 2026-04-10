@@ -27,8 +27,39 @@ QR_INVITE_EXPIRY_SECONDS = 60
 
 def _load_workspaces() -> dict:
     if WORKSPACES_FILE.exists():
-        return json.loads(WORKSPACES_FILE.read_text(encoding="utf-8"))
+        ws = json.loads(WORKSPACES_FILE.read_text(encoding="utf-8"))
+        if _normalize_workspace_members(ws):
+            _save_workspaces(ws)
+        return ws
     return {}
+
+
+def _normalize_workspace_members(workspaces: dict) -> bool:
+    """Best-effort schema migration for workspace members.
+
+    Ensures each member has `joined_at`:
+    - owner: backfill to workspace `created_at` when missing
+    - non-owner: backfill to "now" when missing (safer default)
+    """
+    changed = False
+    now_iso = datetime.now().isoformat()
+    for ws in workspaces.values():
+        ws_created = str(ws.get("created_at", "")).strip() or now_iso
+        members = ws.get("members", [])
+        if not isinstance(members, list):
+            continue
+        for m in members:
+            if not isinstance(m, dict):
+                continue
+            joined = str(m.get("joined_at", "")).strip()
+            if joined:
+                continue
+            if m.get("role") == "owner":
+                m["joined_at"] = ws_created
+            else:
+                m["joined_at"] = now_iso
+            changed = True
+    return changed
 
 
 def _save_workspaces(ws: dict):
@@ -78,16 +109,17 @@ def create_workspace(name: str, owner_user_id: str) -> dict:
     """Create a new workspace. Returns workspace dict."""
     workspaces = _load_workspaces()
     ws_id = _generate_id()
+    created_at = datetime.now().isoformat()
 
     ws = {
         "workspace_id": ws_id,
         "name": name.strip() or "Home",
         "members": [
-            {"user_id": owner_user_id, "role": "owner"},
+            {"user_id": owner_user_id, "role": "owner", "joined_at": created_at},
         ],
         "invites": [],
         "created_by": owner_user_id,
-        "created_at": datetime.now().isoformat(),
+        "created_at": created_at,
     }
 
     workspaces[ws_id] = ws
@@ -291,7 +323,11 @@ def accept_invite(code: str, user_id: str) -> dict | None:
                 }
 
             # Add as member
-            ws["members"].append({"user_id": user_id, "role": invite["role"]})
+            ws["members"].append({
+                "user_id": user_id,
+                "role": invite["role"],
+                "joined_at": datetime.now().isoformat(),
+            })
 
             # Remove single-use invite (email invites) or expired QR invites
             ws["invites"] = [inv for inv in ws["invites"] if inv["code"] != code]
@@ -322,7 +358,21 @@ def get_members(workspace_id: str) -> list[dict] | None:
         members.append({
             "user_id": m["user_id"],
             "role": m["role"],
+            "joined_at": m.get("joined_at"),
             "email": user["email"] if user else "unknown",
             "name": user["name"] if user else "unknown",
         })
     return members
+
+
+def get_member_joined_at(workspace_id: str, user_id: str) -> str | None:
+    """Get member joined_at timestamp in ISO format, if present."""
+    workspaces = _load_workspaces()
+    ws = workspaces.get(workspace_id)
+    if not ws:
+        return None
+    for m in ws.get("members", []):
+        if m.get("user_id") == user_id:
+            joined_at = str(m.get("joined_at", "")).strip()
+            return joined_at or None
+    return None

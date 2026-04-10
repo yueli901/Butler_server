@@ -26,7 +26,7 @@ import json
 import threading
 import traceback
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -51,6 +51,7 @@ from app.workspace_store import (
     create_workspace, list_user_workspaces, rename_workspace,
     delete_workspace, leave_workspace, remove_member, get_workspace_dir,
     check_permission, create_invite, accept_invite, get_members,
+    get_user_role, get_member_joined_at,
 )
 
 app = FastAPI(title="Butler Agent API", version="0.2.0")
@@ -209,8 +210,12 @@ def _run_agent_task(request_id: str, workspace_id: str, request_text: str, langu
                 _requests[request_id]["stage"] = stage
 
     try:
+        with _lock:
+            requested_by_user_id = _requests.get(request_id, {}).get("user_id")
+
         result = run_agent(request_text, user_id=workspace_id, language=language,
-                           dry_run=False, on_stage=on_stage)
+                           dry_run=False, on_stage=on_stage,
+                           requested_by_user_id=requested_by_user_id)
 
         with _lock:
             entry = _requests[request_id]
@@ -626,6 +631,48 @@ def undo_request_endpoint(request_id: str, user: dict = Depends(get_current_user
         raise HTTPException(500, "Missing workspace in request metadata")
     if not check_permission(workspace_id, user["user_id"], "edit"):
         raise HTTPException(403, "No edit permission for this workspace")
+
+    role = get_user_role(workspace_id, user["user_id"])
+    if not role:
+        raise HTTPException(403, "Not a member")
+
+    requester_id = user["user_id"]
+    is_owner = role == "owner"
+
+    # Persisted creator for durable policy (survives restarts). Fallback to in-memory tracker.
+    request_creator = str(req_meta.get("requested_by", "")).strip()
+    if not request_creator:
+        with _lock:
+            request_creator = str(_requests.get(request_id, {}).get("user_id", "")).strip()
+
+    if not is_owner and request_creator != requester_id:
+        joined_at_raw = get_member_joined_at(workspace_id, requester_id)
+        request_created_raw = str(req_meta.get("created", "")).strip()
+
+        if not joined_at_raw or not request_created_raw:
+            raise HTTPException(403, "Only workspace owner can undo this legacy request")
+
+        def _parse_iso(ts: str) -> datetime | None:
+            try:
+                dt = datetime.fromisoformat(ts)
+            except ValueError:
+                if ts.endswith("Z"):
+                    try:
+                        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                    except ValueError:
+                        return None
+                else:
+                    return None
+            if dt.tzinfo is not None:
+                return dt.astimezone(timezone.utc).replace(tzinfo=None)
+            return dt
+
+        joined_at = _parse_iso(joined_at_raw)
+        request_created = _parse_iso(request_created_raw)
+        if not joined_at or not request_created:
+            raise HTTPException(403, "Only workspace owner can undo this legacy request")
+        if request_created < joined_at:
+            raise HTTPException(403, "Cannot undo requests created before you joined this workspace")
 
     ok = undo_request(request_id)
     if not ok:
