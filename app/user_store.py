@@ -264,8 +264,7 @@ def verify_email(email: str, code: str) -> dict | None:
     user.pop("verification_expires", None)
     _save_users(users)
 
-    # Create workspace
-    _init_workspace(user["user_id"])
+    # No workspace created here — user creates workspaces explicitly via POST /workspaces
 
     return {"user_id": user["user_id"], "email": email, "name": user["name"], "token": token}
 
