@@ -1,163 +1,263 @@
-# Butler — Product Roadmap & TODO
+# Butler — Product Roadmap
 
-## P0 — Critical (blocks daily use)
-
-### Fix: Hardcoded Chinese strings in code
-Several views have hardcoded Chinese instead of localization keys: folder rename alert ("重命名分类"), remove-from-folder button, shopping "bought" request text. Must use localized keys for all user-facing strings.
-
-### Fix: Shopping list "bought" workflow
-"Mark as done" then "Add checked to inventory" is a confusing two-step process. The merge button sends a Chinese-only agent request regardless of app language. Simplify to: tap "bought" → directly adds to inventory + removes from shopping, with proper localization.
-
-### Fix: Offline sync is incomplete
-OfflineSyncManager marks dirty but doesn't actually queue mutations. If user edits offline and connection returns, changes may not sync. Implement proper mutation queue with retry.
-
-### Fix: Sync errors are silent
-Failed pulls/pushes print to console only. User has no idea if their data synced. Add a brief toast/banner for sync success/failure.
-
-### Agent: Show transcribed text before dismissing
-After voice recording, show the transcribed text briefly so user can verify what was heard. Currently the sheet dismisses immediately — user can't catch mishearing.
+> **Not** an inventory manager. **A system that remembers what you have and makes sure you're always prepared.**
+>
+> Users don't want to log items or manage lists. They want to **not forget, not run out, not overbuy, and be prepared.**
 
 ---
 
-## P1 — High (major UX improvement)
+## Phase 1 — Must Win: Frictionless Input + Smart Inventory + Auto Shopping
 
-### Onboarding: First-launch tutorial
-New users see an empty screen with no guidance. Add a 3-screen onboarding: (1) "Talk to manage inventory" with mic demo, (2) "Drag items to create folders", (3) "Shopping list syncs with inventory". Show only once.
+### 🔥 Zero-Effort Logging (if input is painful, the product dies)
 
-### Agent: Plan preview before execution
-After transcription, show the agent's plan ("I'll add 5 eggs and remove milk from shopping list") with Confirm/Cancel buttons. Currently the agent runs blindly — users can't catch misinterpretations before data changes.
+#### P0: Fix voice flow — show transcription before executing
+After recording, show transcribed text with Confirm/Edit/Cancel. Currently dismisses immediately — user can't catch mishearing. This is the #1 trust-killer.
 
-### Inventory: Low-stock & expiry badges on tiles
-Item tiles show only name + quantity. Add visual badges: red dot for expired, orange for near-expiry, yellow for low-stock. This info exists in the data (tags) but isn't surfaced on the main view.
+#### P0: Fix hardcoded Chinese strings
+Folder rename ("重命名分类"), shopping "bought" request, remove-from-folder button. All must use localization keys. Breaks app for non-Chinese users.
 
-### Inventory: Quick quantity edit
-Tap-and-hold or swipe on a tile to +/- quantity without navigating to the full detail view. Most common action shouldn't require 3 taps.
+#### P0: Fix shopping "bought" workflow
+"Mark done" then "Add checked to inventory" is confusing two-step. Simplify: one-tap "bought" → adds to inventory + removes from shopping. Localize the agent request text.
 
-### History: Retry failed requests
-Add a "Retry" button on failed request cards. Currently users must re-record the same voice request manually.
+#### P1: Photo → auto-detect items
+Camera captures grocery bags, fridge contents, receipts, packages → vision API identifies items → auto-populates inventory. This is the biggest friction-killer. Start with receipt parsing (structured text), expand to object detection.
 
-### History: Show what changed (visual diff)
-Diff text is shown as raw monospaced text. Render a proper before/after comparison: "Eggs: 3 → 7" with color coding (green for increase, red for decrease).
+#### P1: Receipt parsing → auto-add
+Photograph a grocery receipt → OCR extracts items + quantities + prices → bulk-add to inventory. Use OpenAI vision or dedicated receipt OCR.
 
-### Voice: Show error with retry button
-When transcription or upload fails, show a clear error + "Try Again" button instead of just error text. Current flow: error appears, user must dismiss sheet and start over.
+#### P1: Voice — mixed language support
+Remove single-language hint to Whisper. Users mix Chinese + English ("我买了milk"). Let Whisper auto-detect.
 
-### Voice: Support mixed-language input
-Remove single-language hint to Whisper. Let Whisper auto-detect language. Users frequently mix Chinese + English ("我买了milk和bread").
+#### P1: Voice — retry on failure
+Show clear error + "Try Again" button when transcription fails. Currently: error text appears, user must dismiss and start over.
 
-### Periodic consumption function
-Add recurring daily/weekly consumption rules per item (e.g., "coffee beans: -13g/day"). Server applies consumption at snapshot time or on-demand. Frontend shows projected depletion date.
-
----
-
-## P2 — Medium (polish & delight)
-
-### Inventory: Drag-to-folder discovery hint
-First time a user has 2+ ungrouped items, show a subtle tooltip: "Drag one item onto another to create a folder". Dismiss after first successful drag.
-
-### Inventory: Item count per folder
-Show "(5 items)" next to folder name when collapsed, so user knows what's inside without expanding.
-
-### Shopping: Inline quantity edit
-Let user tap quantity on a shopping item to edit it directly, without deleting and re-adding.
-
-### Shopping: Notes field
-Add a notes field to shopping items ("get the organic kind", "V60 size"). Currently only name + qty + unit.
-
-### Settings: Customizable reminder time
-Currently fixed at 9:30 AM. Add a time picker.
-
-### Settings: Server URL configuration
-Currently hardcoded to an IP address. Add a text field in settings to change API endpoint. Essential for self-hosting.
-
-### Settings: App version & about page
-Show version number, build date, link to GitHub repos, privacy policy placeholder.
-
-### Settings: Account deletion
-Add "Delete Account" button that calls `DELETE /auth/account` and logs out. Currently no way to delete an account from the app.
-
-### Sync: Visual sync status
-Show a small sync icon in header that animates during sync. After sync, briefly show "✓ Synced" or "✗ Sync failed".
-
-### Sync: Debounce concurrent requests
-Multiple rapid tab switches or pull-to-refresh can fire concurrent sync requests. Add debouncing.
-
-### Agent: Smarter noop responses
-When agent returns noop for off-topic requests, show a friendly message in the user's language instead of the raw plan intent.
-
-### Error: Structured error messages
-Replace raw API errors ("Whisper API 429", "bad server response") with human-readable messages ("Server is busy, try again in a moment", "Can't reach server, check your connection").
+#### P2: Repeat detection
+"You buy oat milk every week. Add again?" — detect purchase patterns from history, prompt user proactively.
 
 ---
 
-## P3 — Low (nice to have)
+### 🧩 Smart Inventory (beyond a list)
 
-### Accessibility: VoiceOver labels
-Add accessibilityLabel and accessibilityHint to all interactive elements: item tiles, folder tiles, delete buttons, mic button, status dots, connection indicator.
+#### P0: Fix offline sync
+OfflineSyncManager marks dirty but doesn't queue mutations. Implement proper mutation queue with retry on reconnect.
 
-### Accessibility: Color-blind safe status
-History status dots use color only. Add text labels or shapes (✓ for completed, ✗ for failed, ◦ for queued, ◉ for running).
+#### P0: Fix silent sync errors
+Add toast/banner for sync success/failure. Users currently have no idea if data synced.
 
-### Localization: Complete all strings
-Audit Localizable.xcstrings for missing translations. Some VoiceRecorder errors are English-only. Agent mode descriptions not localized.
+#### P1: Low-stock & expiry badges on tiles
+Red dot for expired, orange for near-expiry, yellow for low-stock. Data exists in tags — surface it visually on the main grid.
 
-### Performance: Pagination for large inventories
-Currently all items load at once. Add lazy loading / pagination for 500+ items.
+#### P1: Quick quantity edit
+Tap-hold or swipe on tile → +/- stepper appears. Most common action shouldn't need 3 taps to reach detail view.
 
-### Performance: Differential sync
-Currently pulls entire workspace on every sync. Add ETag or last-modified header to only fetch changed data.
+#### P1: Consumption tracking (implicit)
+Track how fast items deplete based on quantity changes over time. Estimate consumption rate. Show "runs out in ~X days" on item detail.
 
-### History: Date grouping
-Group history entries by date ("Today", "Yesterday", "April 8") instead of flat list.
+#### P1: Periodic consumption rules
+User sets "coffee beans: -13g/day". Server applies at daily snapshot. Frontend shows projected depletion date + auto low-stock warnings.
 
-### History: Filter by status
-Add filter chips: All / Completed / Failed / Running.
+#### P1: Expiry intelligence — "eat this first"
+Sort/highlight by urgency: items expiring soonest shown first or badged. Not just dates — actionable priority.
 
-### Data: Export inventory
-Add "Export as CSV" button in settings that downloads current items.csv.
+#### P1: Duplicate awareness
+When adding an item, check if similar name exists. "You already have 3 bottles of soy sauce — add anyway?" Prevents accidental duplicates.
 
-### Data: Barcode scanning
-Camera-based barcode scanning to quickly add items. Map barcode to product name via Open Food Facts API.
+#### P2: Location awareness
+Items tagged by physical location (fridge, freezer, cabinet, bathroom, storage). Already in schema — surface as filter tabs or folder grouping option.
 
-### Agent: Clarification loop
-When agent plan is ambiguous ("restock" without specifying what), return a question to the user instead of failing silently. Requires UI for back-and-forth conversation.
+#### P2: "Do I have X?" / "Where is X?" / "When did I last buy X?"
+Voice queries answered by agent. Already supported by query steps — make it more discoverable. Show as suggested prompts on empty state.
 
-### Agent: Context-aware suggestions
-When inventory is low on items, proactively suggest adding them to shopping list. "You're running low on eggs (3 left, threshold 6). Add to shopping list?"
+#### P2: Drag-to-folder discovery hint
+First time user has 2+ ungrouped items, show tooltip: "Drag one item onto another to create a folder."
+
+#### P2: Item count per folder
+Show "(5 items)" next to collapsed folder name.
 
 ---
 
-## Future — Major Features
+### 🛒 Autonomous Shopping Assistant
 
-### Auth: Email verification
-Send 6-digit code on registration. Verify before account activates. Prevents email squatting. Implementation: SMTP/SendGrid, `POST /auth/verify`, code expiry (10 min).
+#### P1: Auto low-stock detection → auto shopping list
+Server batch job: scan items where `0 < qty <= threshold`, auto-add to shopping.csv if not already there. Runs daily alongside snapshots.
 
-### Auth: Password reset
-`POST /auth/forgot-password` → sends reset code. `POST /auth/reset-password` → accepts code + new password.
+#### P1: Predictive restock — "you'll run out in 2 days"
+Based on consumption tracking: calculate days until depletion. When < 3 days, auto-add to shopping with notification.
 
-### Auth: Token expiry
-Add 30-day expiry to tokens. On expiry, app shows login screen. Optional refresh token flow.
+#### P2: Recurring items
+Mark items as "buy weekly" or "buy monthly". System auto-adds to shopping list on schedule.
 
-### Auth: Rate limiting
-5 login attempts per minute per IP. Prevents brute-force attacks.
+#### P2: Shopping — inline quantity edit
+Tap quantity on shopping item to edit directly.
 
-### Security: HTTPS
-Deploy behind nginx + Let's Encrypt. Required before any public release.
+#### P2: Shopping — notes field
+"Get the organic kind", "V60 size". Currently only name + qty + unit.
 
-### Multi-user: Sub-accounts (workspaces)
-Each user can create sub-accounts (e.g., "Kitchen", "Bathroom", "Office"). Switching sub-account shows that workspace's inventory, shopping, history, and settings. Default sub-account created on signup. Each sub-account has its own data directory on server.
+#### P3: Location-aware reminder
+"You're near Tesco — want to buy eggs?" Requires background location + geofencing. High value but high privacy sensitivity.
 
-### Multi-user: Sharing via QR code
-Owner of a sub-account can generate QR code. Other users scan it to join as editors. Add a "+" button in top bar with dropdown: "Add account" opens camera to scan QR. Requires: QR generation, camera scanner, role-based permissions (owner/editor) on server.
+---
 
-### Push notifications
-Replace 2-second polling with APNs push when agent task completes. Requires: APNs certificate, server-side push integration, device token registration.
+## Phase 2 — Magic: Prediction + Bundles + Collaboration
 
-### Real-time collaboration
-Multi-device live sync via WebSocket. See changes from other household members in real-time.
+### 🎒 Bundles / Kits (extremely powerful, underrated)
 
-### Data: Item images
-Attach photos to items (barcode scan, product photo). Requires: image upload endpoint, storage (S3/local), thumbnail generation.
+#### P2: Kit templates
+Create reusable kits: "Travel kit", "Gym bag", "Baby bag", "Cleaning supplies". Each kit lists required items. One tap → check what's missing from inventory → auto-add missing to shopping.
 
-### OAuth: Google & Apple Sign-In
-Add social login on top of email+password. Extend user_store.py with OAuth provider fields.
+#### P2: Packing list generator
+"3-day trip" → system generates packing list from kit template, cross-references what you own, highlights what to buy/pack.
+
+#### P3: Community kit templates
+Pre-built kits shared between users: "Newborn essentials", "Camping checklist", "First apartment".
+
+### 👥 Collaboration (very high ROI for adoption)
+
+#### Future: Sub-accounts (workspaces)
+Each user creates sub-accounts ("Kitchen", "Bathroom", "Office"). Switching shows that workspace's inventory, shopping, history, settings. Each has its own data directory on server.
+
+#### Future: Sharing via QR code
+Owner generates QR code for a workspace. Others scan to join as editors. "+" button in top bar → dropdown "Add account" → opens camera. Requires: QR generation, camera scanner, role-based permissions (owner/editor).
+
+#### Future: Shared shopping list (real-time)
+Multiple household members see same list. Real-time updates via WebSocket. "milk bought" notifications.
+
+#### Future: Change notifications
+Push when household member modifies shared inventory. "Partner bought eggs" / "Toothpaste marked as finished".
+
+#### Future: Responsibility assignment
+Assign items or shopping tasks to specific members. "You're responsible for buying cleaning supplies this week."
+
+### 🤖 Agent Intelligence (not overkill — just enough to feel smart)
+
+#### P1: Agent plan preview
+After transcription, show plan with Confirm/Cancel. "I'll add 5 eggs and remove milk from shopping list — OK?"
+
+#### P1: History — retry failed requests
+"Retry" button on failed cards. Currently must re-record manually.
+
+#### P1: History — visual diff
+Render "Eggs: 3 → 7" with color coding instead of raw monospaced diff text.
+
+#### P2: Smarter noop responses
+Friendly message in user's language for off-topic requests instead of raw plan intent.
+
+#### P2: Structured error messages
+"Server is busy, try again" instead of "Whisper API 429".
+
+#### P2: Habit detection
+"You usually buy this brand" / "You bought this unusually early" — surface as subtle notes, not alerts.
+
+#### P3: Anomaly detection
+Flag unusual patterns: "You added 50 eggs — did you mean 5?"
+
+#### P3: Clarification loop
+When plan is ambiguous ("restock"), ask "Restock what?" instead of failing silently. Requires back-and-forth UI.
+
+#### P3: Context-aware suggestions
+"Running low on eggs (3 left, threshold 6). Add to shopping list?" Proactive, not reactive.
+
+---
+
+## Phase 3 — Delight: Context + Time + Recall
+
+### ⏱️ Time & Context Awareness
+
+#### P3: Morning/evening routine triggers
+"Good morning — eggs expire today, coffee beans running low."
+
+#### P3: Event-based triggers
+"Trip tomorrow → check packing list." Calendar integration or manual event entry.
+
+#### P3: Geo triggers
+Near supermarket → "Want to check your shopping list?" Background location + geofencing.
+
+### 🧠 Memory & Recall Layer
+
+#### P2: "Do I have X?" quick query
+Prominent search or voice shortcut. Already works via agent — make it one-tap.
+
+#### P2: "When did I last buy X?"
+History search by item name. Show purchase timeline.
+
+#### P3: "How much do I spend on X per month?"
+Requires price tracking (from receipts or manual entry). Expansion path, not core.
+
+---
+
+## Infrastructure & Polish
+
+### Onboarding
+#### P1: First-launch tutorial
+3-screen walkthrough: (1) "Talk to manage" with mic demo, (2) "Drag to create folders", (3) "Shopping list auto-syncs". Show once.
+
+### Settings & Trust
+#### P2: Customizable reminder time (currently fixed 9:30 AM)
+#### P2: Server URL configuration (currently hardcoded IP)
+#### P2: App version & about page
+#### P2: Account deletion button (calls DELETE /auth/account)
+#### P2: Sync status indicator (animated icon during sync, "✓ Synced" toast)
+#### P2: Sync debouncing (prevent concurrent requests on rapid tab switches)
+
+### Accessibility
+#### P3: VoiceOver labels on all interactive elements
+#### P3: Color-blind safe status indicators (shapes + text, not just color dots)
+#### P3: Dynamic Type support audit
+
+### Localization
+#### P2: Complete all string translations (VoiceRecorder errors, agent mode descriptions)
+#### P3: RTL layout support (Arabic, Hebrew — future markets)
+
+### Performance
+#### P3: Pagination for 500+ items
+#### P3: Differential sync (ETag / last-modified, not full workspace pull)
+#### P3: Background sync (app refresh in background)
+
+### Data
+#### P2: Export inventory as CSV/JSON
+#### P2: Barcode scanning → Open Food Facts API → auto-add
+#### P3: Item images (photo upload, thumbnail generation)
+
+### Auth & Security
+#### P1: Email verification (6-digit code, 10-min expiry, SMTP/SendGrid)
+#### P1: Password reset via email
+#### P2: Token expiry (30 days, refresh flow)
+#### P2: Rate limiting (5 login attempts/min/IP)
+#### P1: HTTPS (nginx + Let's Encrypt — required before public release)
+
+### Future Platform
+#### Push notifications (APNs, replace polling)
+#### OAuth (Google + Apple Sign-In)
+#### Real-time collaboration (WebSocket)
+#### Medicine tracking expansion
+#### Pet supplies tracking expansion
+#### Personal care tracking expansion
+
+---
+
+## The Killer Loop
+
+```
+User buys → auto logged (photo/voice/receipt)
+     ↓
+System tracks usage (implicit consumption)
+     ↓
+System predicts shortage ("runs out in 2 days")
+     ↓
+Auto-adds to shopping list
+     ↓
+User buys again (location reminder at store)
+     ↓
+Loop continues — user never manually manages inventory
+```
+
+**If this loop works → product sticks.**
+
+---
+
+## What NOT to Do
+- ❌ Don't go "all-in-one life app" too early
+- ❌ Don't rely on manual logging as primary input
+- ❌ Don't overcomplicate AI — just enough to feel smart, not creepy
+- ❌ Don't break schema consistency (CSV structure is the contract)
+- ❌ Don't add expenses/diet tracking until auto-capture exists
