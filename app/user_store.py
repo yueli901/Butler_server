@@ -26,6 +26,7 @@ SALT_LENGTH = 32
 HASH_ITERATIONS = 600_000
 CODE_LENGTH = 6
 CODE_EXPIRY_MINUTES = 10
+TOKEN_EXPIRY_DAYS = 30
 
 
 # ── Persistence ──
@@ -62,6 +63,14 @@ def _generate_token() -> str:
 
 def _generate_code() -> str:
     return str(random.randint(100000, 999999))
+
+
+def _set_token(user: dict) -> str:
+    """Generate a new token with expiry and store it on the user dict."""
+    token = _generate_token()
+    user["token"] = token
+    user["token_expires_at"] = (datetime.now() + timedelta(days=TOKEN_EXPIRY_DAYS)).isoformat()
+    return token
 
 
 def _make_user_id(email: str) -> str:
@@ -249,9 +258,8 @@ def verify_email(email: str, code: str) -> dict | None:
         return None  # Wrong code
 
     # Activate account
-    token = _generate_token()
     user["verified"] = True
-    user["token"] = token
+    token = _set_token(user)
     user.pop("verification_code", None)
     user.pop("verification_expires", None)
     _save_users(users)
@@ -294,8 +302,7 @@ def login(email: str, password: str) -> dict | None:
     if not _verify_password(password, user["password_hash"], user["password_salt"]):
         return None
 
-    token = _generate_token()
-    user["token"] = token
+    token = _set_token(user)
     _save_users(users)
 
     return {"user_id": user["user_id"], "email": email, "name": user["name"], "token": token}
@@ -352,8 +359,7 @@ def reset_password(email: str, code: str, new_password: str) -> dict | None:
     # Clear reset code and generate new token
     user.pop("reset_code", None)
     user.pop("reset_expires", None)
-    token = _generate_token()
-    user["token"] = token
+    token = _set_token(user)
     _save_users(users)
 
     return {"user_id": user["user_id"], "email": email, "name": user["name"], "token": token}
@@ -367,6 +373,15 @@ def validate_token(token: str) -> dict | None:
     users = _load_users()
     for user in users.values():
         if user.get("token") == token and user.get("verified", False):
+            # Check expiry
+            expires = user.get("token_expires_at")
+            if expires and datetime.now() > datetime.fromisoformat(expires):
+                return None  # Token expired — must re-login
+
+            # Sliding window: extend expiry on each use
+            user["token_expires_at"] = (datetime.now() + timedelta(days=TOKEN_EXPIRY_DAYS)).isoformat()
+            _save_users(users)
+
             return {"user_id": user["user_id"], "email": user["email"], "name": user["name"]}
     return None
 

@@ -92,9 +92,6 @@ Mark items as "buy weekly" or "buy monthly". System auto-adds to shopping list o
 #### P2: Shopping — inline quantity edit
 Tap quantity on shopping item to edit directly.
 
-#### P2: Shopping — notes field
-"Get the organic kind", "V60 size". Currently only name + qty + unit.
-
 #### P3: Location-aware reminder
 "You're near Tesco — want to buy eggs?" Requires background location + geofencing. High value but high privacy sensitivity.
 
@@ -194,10 +191,6 @@ Requires price tracking (from receipts or manual entry). Expansion path, not cor
 3-screen walkthrough: (1) "Talk to manage" with mic demo, (2) "Drag to create folders", (3) "Shopping list auto-syncs". Show once.
 
 ### Settings & Trust
-#### P2: Customizable reminder time (currently fixed 9:30 AM)
-#### P2: Server URL configuration (currently hardcoded IP)
-#### P2: App version & about page
-#### P2: Account deletion button (calls DELETE /auth/account)
 #### P2: Sync status indicator (animated icon during sync, "✓ Synced" toast)
 #### P2: Sync debouncing (prevent concurrent requests on rapid tab switches)
 
@@ -221,9 +214,7 @@ Requires price tracking (from receipts or manual entry). Expansion path, not cor
 #### P3: Item images (photo upload, thumbnail generation)
 
 ### Auth & Security
-#### P2: Token expiry (30 days, refresh flow)
-#### P2: Rate limiting (5 login attempts/min/IP)
-#### P1: HTTPS (nginx + Let's Encrypt — required before public release)
+Done
 
 ### Future Platform
 #### Push notifications (APNs, replace polling)
