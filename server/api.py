@@ -60,6 +60,18 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 _requests: dict[str, dict] = {}
 _lock = threading.Lock()
 
+# Per-workspace agent queue — only one agent runs per workspace at a time
+_workspace_locks: dict[str, threading.Lock] = {}
+_workspace_locks_lock = threading.Lock()
+
+
+def _get_workspace_agent_lock(workspace_id: str) -> threading.Lock:
+    """Get or create a per-workspace lock for serializing agent runs."""
+    with _workspace_locks_lock:
+        if workspace_id not in _workspace_locks:
+            _workspace_locks[workspace_id] = threading.Lock()
+        return _workspace_locks[workspace_id]
+
 
 # ── Rate limiting ──
 
@@ -181,7 +193,12 @@ def _write_csv_from_dicts(path: Path, rows: list[dict]):
 
 
 def _run_agent_task(request_id: str, workspace_id: str, request_text: str, language: str):
-    """Background task — runs the full agent workflow."""
+    """Background task — runs the full agent workflow. One agent per workspace at a time."""
+    ws_agent_lock = _get_workspace_agent_lock(workspace_id)
+
+    # Wait for any other agent on this workspace to finish
+    ws_agent_lock.acquire()
+
     with _lock:
         _requests[request_id]["status"] = "running"
         _requests[request_id]["stage"] = "planning"
@@ -192,8 +209,6 @@ def _run_agent_task(request_id: str, workspace_id: str, request_text: str, langu
                 _requests[request_id]["stage"] = stage
 
     try:
-        # Pass workspace dir as user_id — main.py uses it to find the data
-        ws_dir = str(get_workspace_dir(workspace_id))
         result = run_agent(request_text, user_id=workspace_id, language=language,
                            dry_run=False, on_stage=on_stage)
 
@@ -235,6 +250,9 @@ def _run_agent_task(request_id: str, workspace_id: str, request_text: str, langu
             entry["summary"] = str(e)
             entry["message"] = traceback.format_exc()[:500]
             entry["completed_at"] = datetime.now().isoformat()
+
+    finally:
+        ws_agent_lock.release()
 
 
 def _status_filter(entry: dict) -> dict:
