@@ -43,7 +43,9 @@ from app.diff_checker import format_diff_text
 from app.snapshot_manager import (undo_request, list_snapshots, restore_snapshot,
                                    run_daily_maintenance)
 from app.user_store import (register as user_register, login as user_login,
-                             validate_token, delete_user)
+                             validate_token, delete_user, verify_email,
+                             resend_verification, request_password_reset,
+                             reset_password)
 from app.transcriber import transcribe as whisper_transcribe
 
 app = FastAPI(title="Butler Agent API", version="0.2.0")
@@ -78,6 +80,21 @@ class AuthRegisterRequest(BaseModel):
 class AuthLoginRequest(BaseModel):
     email: str
     password: str
+
+
+class AuthVerifyRequest(BaseModel):
+    email: str
+    code: str
+
+
+class AuthForgotPasswordRequest(BaseModel):
+    email: str
+
+
+class AuthResetPasswordRequest(BaseModel):
+    email: str
+    code: str
+    new_password: str
 
 
 class AgentRequest(BaseModel):
@@ -198,19 +215,53 @@ def health():
 
 @app.post("/auth/register")
 def auth_register(req: AuthRegisterRequest):
-    """Register a new account. Returns token + user_id."""
+    """Step 1: Register. Sends verification code to email. Account not active until verified."""
     result = user_register(req.email, req.password, req.name)
     if not result:
-        raise HTTPException(409, "Email already registered")
+        raise HTTPException(409, "Email already registered and verified")
     return result
+
+
+@app.post("/auth/verify")
+def auth_verify(req: AuthVerifyRequest):
+    """Step 2: Verify email with 6-digit code. Returns token + user_id on success."""
+    result = verify_email(req.email, req.code)
+    if not result:
+        raise HTTPException(400, "Invalid or expired verification code")
+    return result
+
+
+@app.post("/auth/resend-code")
+def auth_resend_code(req: AuthForgotPasswordRequest):
+    """Resend verification code for an unverified account."""
+    ok = resend_verification(req.email)
+    if not ok:
+        raise HTTPException(404, "No pending verification for this email")
+    return {"status": "ok", "message": "Verification code resent"}
 
 
 @app.post("/auth/login")
 def auth_login(req: AuthLoginRequest):
-    """Login with email + password. Returns token + user_id."""
+    """Login with email + password. Rejects unverified accounts."""
     result = user_login(req.email, req.password)
     if not result:
-        raise HTTPException(401, "Invalid email or password")
+        raise HTTPException(401, "Invalid email or password, or account not verified")
+    return result
+
+
+@app.post("/auth/forgot-password")
+def auth_forgot_password(req: AuthForgotPasswordRequest):
+    """Send password reset code to email. Always returns 200 (don't reveal if email exists)."""
+    request_password_reset(req.email)
+    return {"status": "ok", "message": "If this email is registered, a reset code has been sent"}
+
+
+@app.post("/auth/reset-password")
+def auth_reset_password(req: AuthResetPasswordRequest):
+    """Reset password with code. Returns token + user_id on success."""
+    result = reset_password(req.email, req.code, req.new_password)
+    if not result:
+        raise HTTPException(400, "Invalid or expired reset code")
     return result
 
 

@@ -10,11 +10,11 @@
 
 ### 🔥 Zero-Effort Logging (if input is painful, the product dies)
 
-#### P0: Fix voice flow — show transcription before executing
+#### P2: Fix voice flow — show transcription before executing
 After recording, show transcribed text with Confirm/Edit/Cancel. Currently dismisses immediately — user can't catch mishearing. This is the #1 trust-killer.
 
-#### P0: Fix hardcoded Chinese strings
-Folder rename ("重命名分类"), shopping "bought" request, remove-from-folder button. All must use localization keys. Breaks app for non-Chinese users.
+#### P1: Language flexibiity
+Allow Front End to switch between languages
 
 #### P0: Fix shopping "bought" workflow
 "Mark done" then "Add checked to inventory" is confusing two-step. Simplify: one-tap "bought" → adds to inventory + removes from shopping. Localize the agent request text.
@@ -188,7 +188,7 @@ Requires price tracking (from receipts or manual entry). Expansion path, not cor
 ## Infrastructure & Polish
 
 ### Onboarding
-#### P1: First-launch tutorial
+#### P3: First-launch tutorial
 3-screen walkthrough: (1) "Talk to manage" with mic demo, (2) "Drag to create folders", (3) "Shopping list auto-syncs". Show once.
 
 ### Settings & Trust

@@ -5,6 +5,7 @@
 Given the user request and data metadata below, decompose the request into steps. Each step is one atomic operation. Simple requests = 1 step. Complex = several. Group operations into one step if one round of script in sandbox can run them all.
 
 # OUTPUT FORMAT
+
 ```json
 {{
   "type": "execute" | "noop",
@@ -19,5 +20,7 @@ Given the user request and data metadata below, decompose the request into steps
   ]
 }}
 ```
+
+Status for all tasks should all be "pending".
 For noop: steps=[].
 Return fenced JSON.

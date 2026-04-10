@@ -21,6 +21,13 @@ DOCKER_IMAGE = "inventory-sandbox"
 MAX_RETRIES_PER_STEP = 2
 MAX_LOOP_ITERATIONS = 20
 
+# Email (for verification codes and password reset)
+SMTP_HOST = os.environ.get("SMTP_HOST", "smtp.gmail.com")
+SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
+SMTP_USER = os.environ.get("SMTP_USER", "")
+SMTP_PASS = os.environ.get("SMTP_PASS", "")
+SMTP_FROM = os.environ.get("SMTP_FROM", "") or os.environ.get("SMTP_USER", "butler@example.com")
+
 # Defaults
 DEFAULT_USER = "user_001"
 DEFAULT_LANGUAGE = "zh-Hans"
