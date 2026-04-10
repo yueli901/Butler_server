@@ -341,9 +341,9 @@ async def submit_voice_request(
     # Transcribe
     try:
         # Map language code to Whisper language hint
-        lang_hint = language.split("-")[0] if language else None  # "zh-Hans" → "zh"
+        # Let Whisper auto-detect language — users may speak in any language
         request_text = whisper_transcribe(audio_bytes, filename=audio.filename or "recording.m4a",
-                                          language=lang_hint)
+                                          language=None)
     except ValueError as e:
         raise HTTPException(422, str(e))  # "too short or unclear"
     except RuntimeError as e:
