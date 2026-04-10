@@ -10,6 +10,8 @@
 
 ### 🔥 Zero-Effort Logging (if input is painful, the product dies)
 
+#### P1: Integrate with Apple watch
+
 #### P2: Fix voice flow — show transcription before executing
 After recording, show transcribed text with Confirm/Edit/Cancel. Currently dismisses immediately — user can't catch mishearing. This is the #1 trust-killer.
 
@@ -219,8 +221,6 @@ Requires price tracking (from receipts or manual entry). Expansion path, not cor
 #### P3: Item images (photo upload, thumbnail generation)
 
 ### Auth & Security
-#### P1: Email verification (6-digit code, 10-min expiry, SMTP/SendGrid)
-#### P1: Password reset via email
 #### P2: Token expiry (30 days, refresh flow)
 #### P2: Rate limiting (5 login attempts/min/IP)
 #### P1: HTTPS (nginx + Let's Encrypt — required before public release)

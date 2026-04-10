@@ -58,14 +58,14 @@ _lock = threading.Lock()
 
 # ── Auth dependency ──
 
-def get_current_user(authorization: str = Header(...)) -> dict:
-    """Extract and validate Bearer token. Returns {"user_id": ..., "email": ..., "name": ...}."""
-    if not authorization.startswith("Bearer "):
-        raise HTTPException(401, "Invalid authorization header")
+def get_current_user(authorization: str = Header(default="")) -> dict:
+    """Extract and validate Bearer token."""
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(401, "Unauthorized")
     token = authorization[7:]
     user = validate_token(token)
     if not user:
-        raise HTTPException(401, "Invalid or expired token")
+        raise HTTPException(401, "Unauthorized")
     return user
 
 
