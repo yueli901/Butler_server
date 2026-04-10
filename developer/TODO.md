@@ -216,7 +216,6 @@ Done
 ### Future Platform
 #### Push notifications (APNs, replace polling)
 #### OAuth (Google + Apple Sign-In)
-#### Real-time collaboration (WebSocket)
 #### Medicine tracking expansion
 #### Pet supplies tracking expansion
 #### Personal care tracking expansion

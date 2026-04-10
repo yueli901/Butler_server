@@ -81,7 +81,7 @@ def _make_user_id(email: str) -> str:
 # ── Email ──
 
 def _send_email(to: str, subject: str, html: str, plain: str = "") -> bool:
-    """Send HTML email via SMTP. Falls back to plain text. Returns True on success."""
+    """Send HTML email via SMTP. Returns True on success."""
     if not SMTP_USER or not SMTP_PASS:
         print(f"[email] SMTP not configured — would send to {to}: {subject}")
         return True
@@ -90,20 +90,21 @@ def _send_email(to: str, subject: str, html: str, plain: str = "") -> bool:
 
     msg = MIMEMultipart("alternative")
     msg["Subject"] = subject
-    msg["From"] = SMTP_FROM
+    msg["From"] = SMTP_FROM or SMTP_USER  # Fall back to login email
     msg["To"] = to
 
-    # Plain text fallback
     if plain:
         msg.attach(MIMEText(plain, "plain", "utf-8"))
-    # HTML version (preferred by email clients)
     msg.attach(MIMEText(html, "html", "utf-8"))
 
     try:
-        with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as server:
-            server.starttls()
-            server.login(SMTP_USER, SMTP_PASS)
-            server.send_message(msg)
+        server = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15)
+        server.ehlo()
+        server.starttls()
+        server.ehlo()
+        server.login(SMTP_USER, SMTP_PASS)
+        server.send_message(msg)
+        server.quit()
         print(f"[email] sent to {to}: {subject}")
         return True
     except Exception as e:
