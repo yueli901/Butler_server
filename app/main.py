@@ -115,6 +115,31 @@ def load_workspace(user_id: str) -> Path:
     sys.exit(1)
 
 
+# ── Workspace locking ──
+
+import fcntl
+
+class WorkspaceLock:
+    """File-based lock to prevent concurrent modifications to a workspace.
+    Blocks manual sync while agent is running, and vice versa."""
+
+    def __init__(self, workspace_dir: Path):
+        self.lock_path = workspace_dir / ".lock"
+        self._fd = None
+
+    def __enter__(self):
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        self._fd = open(self.lock_path, "w")
+        fcntl.flock(self._fd, fcntl.LOCK_EX)  # Blocking exclusive lock
+        return self
+
+    def __exit__(self, *args):
+        if self._fd:
+            fcntl.flock(self._fd, fcntl.LOCK_UN)
+            self._fd.close()
+            self._fd = None
+
+
 # ── Deterministic updated_at ──
 
 def stamp_updated_at(before_dir: Path, after_dir: Path):
@@ -194,6 +219,9 @@ def run(request: str, user_id: str = DEFAULT_USER, language: str = DEFAULT_LANGU
     print(f"{'='*60}\n")
 
     user_workspace = load_workspace(user_id)
+    ws_lock = WorkspaceLock(user_workspace)
+    ws_lock.__enter__()  # Lock workspace for entire agent run
+
     req_dir = create_request_dir(user_id, request)
     init_workspace(req_dir, user_workspace)
     working_ws = req_dir / "workspace"
@@ -237,6 +265,7 @@ def run(request: str, user_id: str = DEFAULT_USER, language: str = DEFAULT_LANGU
 
         sw.lap("done")
         sw.print_summary()
+        ws_lock.__exit__(None, None, None)  # Release workspace lock
         return {
             "request": request, "user": user_id,
             "all_steps_done": True, "approved": True,
@@ -468,6 +497,7 @@ def run(request: str, user_id: str = DEFAULT_USER, language: str = DEFAULT_LANGU
     audit.save(req_dir / "audit.json")
 
     sw.print_summary()
+    ws_lock.__exit__(None, None, None)  # Release workspace lock
     return final_result
 
 

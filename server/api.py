@@ -620,35 +620,59 @@ def api_get_workspace_data(workspace_id: str, user: dict = Depends(get_current_u
 @app.post("/workspaces/{workspace_id}/sync")
 def api_sync_workspace_data(workspace_id: str, data: WorkspaceData,
                             user: dict = Depends(get_current_user)):
-    """Upload workspace data from device."""
+    """Upload workspace data. Row-level merge: newer updated_at wins per row."""
     if not check_permission(workspace_id, user["user_id"], "edit"):
         raise HTTPException(403, "No edit permission")
     ws_dir = get_workspace_dir(workspace_id)
     ws_dir.mkdir(parents=True, exist_ok=True)
 
-    from app.diff_checker import diff_csv
-    import tempfile, shutil
+    from app.main import WorkspaceLock
+    from app.diff_checker import read_csv_rows
+    import csv as csvmod
 
-    diffs = []
-    for fname, rows in [("items.csv", data.items), ("shopping.csv", data.shopping)]:
-        if not rows:
-            continue
-        server_path = ws_dir / fname
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".csv", delete=False, encoding="utf-8") as tmp:
-            import csv as csvmod
-            w = csvmod.DictWriter(tmp, fieldnames=rows[0].keys())
-            w.writeheader()
-            w.writerows(rows)
-            tmp_path = Path(tmp.name)
-        try:
-            if server_path.exists():
-                d = diff_csv(server_path, tmp_path)
-                if d["has_changes"]:
-                    diffs.append(d)
-            shutil.move(str(tmp_path), str(server_path))
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            raise
+    conflicts = 0
+    merged_count = 0
+
+    with WorkspaceLock(ws_dir):
+        # Merge items.csv — row-level by name, newer updated_at wins
+        if data.items:
+            server_path = ws_dir / "items.csv"
+            server_rows = read_csv_rows(server_path) if server_path.exists() else []
+            server_by_name = {r.get("name", ""): r for r in server_rows if r.get("name")}
+            incoming_by_name = {r.get("name", ""): r for r in data.items if r.get("name")}
+
+            merged = dict(server_by_name)  # Start with server state
+            for name, incoming_row in incoming_by_name.items():
+                server_row = server_by_name.get(name)
+                if not server_row:
+                    merged[name] = incoming_row  # New item from client
+                    merged_count += 1
+                else:
+                    # Compare updated_at — newer wins
+                    server_ts = server_row.get("updated_at", "")
+                    incoming_ts = incoming_row.get("updated_at", "")
+                    if incoming_ts >= server_ts:
+                        merged[name] = incoming_row  # Client is newer
+                        merged_count += 1
+                    else:
+                        conflicts += 1  # Server is newer, keep server version
+
+            # Write merged result
+            merged_rows = list(merged.values())
+            if merged_rows:
+                fieldnames = list(merged_rows[0].keys())
+                with open(server_path, "w", newline="", encoding="utf-8") as f:
+                    w = csvmod.DictWriter(f, fieldnames=fieldnames)
+                    w.writeheader()
+                    w.writerows(merged_rows)
+
+        # Merge shopping.csv — simpler: client version wins (no updated_at on shopping)
+        if data.shopping:
+            server_path = ws_dir / "shopping.csv"
+            with open(server_path, "w", newline="", encoding="utf-8") as f:
+                w = csvmod.DictWriter(f, fieldnames=data.shopping[0].keys())
+                w.writeheader()
+                w.writerows(data.shopping)
 
     from app.csv_metadata import write_metadata_files
     write_metadata_files(ws_dir)
@@ -656,7 +680,8 @@ def api_sync_workspace_data(workspace_id: str, data: WorkspaceData,
     return {
         "status": "ok",
         "workspace_id": workspace_id,
-        "diffs_applied": len(diffs),
+        "merged_rows": merged_count,
+        "conflicts_server_kept": conflicts,
     }
 
 
