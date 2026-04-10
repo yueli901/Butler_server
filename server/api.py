@@ -47,6 +47,11 @@ from app.user_store import (register as user_register, login as user_login,
                              resend_verification, request_password_reset,
                              reset_password)
 from app.transcriber import transcribe as whisper_transcribe
+from app.workspace_store import (
+    create_workspace, list_user_workspaces, get_workspace, rename_workspace,
+    delete_workspace, leave_workspace, remove_member, get_workspace_dir,
+    check_permission, create_invite, accept_invite, get_members,
+)
 
 app = FastAPI(title="Butler Agent API", version="0.2.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
@@ -128,6 +133,7 @@ class AuthResetPasswordRequest(BaseModel):
 
 class AgentRequest(BaseModel):
     request_text: str
+    workspace_id: str = ""
     language: str = DEFAULT_LANGUAGE
 
 
@@ -174,7 +180,7 @@ def _write_csv_from_dicts(path: Path, rows: list[dict]):
         w.writerows(rows)
 
 
-def _run_agent_task(request_id: str, user_id: str, request_text: str, language: str):
+def _run_agent_task(request_id: str, workspace_id: str, request_text: str, language: str):
     """Background task — runs the full agent workflow."""
     with _lock:
         _requests[request_id]["status"] = "running"
@@ -186,7 +192,9 @@ def _run_agent_task(request_id: str, user_id: str, request_text: str, language: 
                 _requests[request_id]["stage"] = stage
 
     try:
-        result = run_agent(request_text, user_id=user_id, language=language,
+        # Pass workspace dir as user_id — main.py uses it to find the data
+        ws_dir = str(get_workspace_dir(workspace_id))
+        result = run_agent(request_text, user_id=workspace_id, language=language,
                            dry_run=False, on_stage=on_stage)
 
         with _lock:
@@ -315,16 +323,154 @@ def auth_delete_account(user: dict = Depends(get_current_user)):
     return {"status": "ok", "message": "Account and all data deleted"}
 
 
-# ── Request endpoints (token required) ──
+# ── Workspace endpoints ──
+
+class CreateWorkspaceRequest(BaseModel):
+    name: str = "Home"
+
+
+class RenameWorkspaceRequest(BaseModel):
+    name: str
+
+
+class InviteRequest(BaseModel):
+    method: str = "qr"  # "qr" or "email"
+    email: str = ""  # required if method="email"
+
+
+class JoinRequest(BaseModel):
+    code: str
+
+
+class RemoveMemberRequest(BaseModel):
+    user_id: str
+
+
+@app.post("/workspaces")
+def api_create_workspace(req: CreateWorkspaceRequest, user: dict = Depends(get_current_user)):
+    """Create a new workspace. Caller becomes owner."""
+    return create_workspace(req.name, user["user_id"])
+
+
+@app.get("/workspaces")
+def api_list_workspaces(user: dict = Depends(get_current_user)):
+    """List all workspaces the user is a member of."""
+    return list_user_workspaces(user["user_id"])
+
+
+@app.patch("/workspaces/{workspace_id}")
+def api_rename_workspace(workspace_id: str, req: RenameWorkspaceRequest,
+                         user: dict = Depends(get_current_user)):
+    """Rename a workspace (owner only)."""
+    if not rename_workspace(workspace_id, req.name, user["user_id"]):
+        raise HTTPException(403, "Not allowed or workspace not found")
+    return {"status": "ok"}
+
+
+@app.delete("/workspaces/{workspace_id}")
+def api_delete_workspace(workspace_id: str, user: dict = Depends(get_current_user)):
+    """Delete a workspace and all data (owner only)."""
+    if not delete_workspace(workspace_id, user["user_id"]):
+        raise HTTPException(403, "Not allowed or workspace not found")
+    return {"status": "ok"}
+
+
+@app.post("/workspaces/{workspace_id}/leave")
+def api_leave_workspace(workspace_id: str, user: dict = Depends(get_current_user)):
+    """Leave a workspace (non-owners only)."""
+    if not leave_workspace(workspace_id, user["user_id"]):
+        raise HTTPException(400, "Cannot leave (are you the owner?)")
+    return {"status": "ok"}
+
+
+@app.get("/workspaces/{workspace_id}/members")
+def api_get_members(workspace_id: str, user: dict = Depends(get_current_user)):
+    """List workspace members."""
+    if not check_permission(workspace_id, user["user_id"], "view"):
+        raise HTTPException(403, "Not a member")
+    members = get_members(workspace_id)
+    if members is None:
+        raise HTTPException(404, "Workspace not found")
+    return members
+
+
+@app.delete("/workspaces/{workspace_id}/members/{target_user_id}")
+def api_remove_member(workspace_id: str, target_user_id: str,
+                      user: dict = Depends(get_current_user)):
+    """Remove a member from workspace (owner only)."""
+    if not remove_member(workspace_id, target_user_id, user["user_id"]):
+        raise HTTPException(403, "Not allowed")
+    return {"status": "ok"}
+
+
+@app.post("/workspaces/{workspace_id}/invite")
+def api_create_invite(workspace_id: str, req: InviteRequest,
+                      user: dict = Depends(get_current_user)):
+    """Generate an invite code (owner only). method='qr' (1-min) or 'email' (no expiry)."""
+    result = create_invite(workspace_id, user["user_id"], req.method)
+    if not result:
+        raise HTTPException(403, "Not allowed or workspace not found")
+
+    # If email method, send invite email
+    if req.method == "email" and req.email:
+        from app.user_store import _send_email
+        invite_url = f"https://api.greybay.org/invite/{result['code']}"
+        _send_email(
+            to=req.email,
+            subject=f"Butler — You're invited to '{result['workspace_name']}'",
+            html=f"""<p>You've been invited to join <strong>{result['workspace_name']}</strong> on Butler.</p>
+<p><a href="{invite_url}" style="display:inline-block;padding:12px 24px;background:#4A90D9;color:white;border-radius:8px;text-decoration:none;font-weight:600;">Accept Invite</a></p>
+<p style="color:#888;font-size:13px;">Or open this link: {invite_url}</p>""",
+            plain=f"You're invited to join '{result['workspace_name']}' on Butler.\n\nAccept: {invite_url}",
+        )
+
+    return result
+
+
+@app.post("/workspaces/join")
+def api_join_workspace(req: JoinRequest, user: dict = Depends(get_current_user)):
+    """Join a workspace via invite code."""
+    result = accept_invite(req.code, user["user_id"])
+    if not result:
+        raise HTTPException(400, "Invalid or expired invite code")
+    return result
+
+
+# Invite link handler (no auth — opens web page for unauthenticated users)
+from fastapi.responses import HTMLResponse
+
+@app.get("/invite/{code}", response_class=HTMLResponse)
+def invite_landing_page(code: str):
+    """Web page for invite links. Tells user to open the app."""
+    return f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Butler Invite</title>
+<style>body{{font-family:-apple-system,sans-serif;text-align:center;padding:60px 24px;color:#333;}}
+.code{{background:#f0f4f8;padding:16px;border-radius:12px;font-family:monospace;font-size:18px;margin:24px auto;max-width:300px;word-break:break-all;}}
+.btn{{display:inline-block;padding:14px 28px;background:#4A90D9;color:white;border-radius:12px;text-decoration:none;font-weight:600;margin-top:16px;}}
+</style></head>
+<body>
+<div style="font-size:48px;margin-bottom:16px;">📦</div>
+<h1>Butler Invite</h1>
+<p>You've been invited to a shared workspace.</p>
+<p>Open the Butler app and tap <strong>+</strong> → <strong>Join with Code</strong></p>
+<div class="code">{code}</div>
+<p style="color:#888;font-size:13px;">Or scan the QR code if you have one.</p>
+</body></html>"""
+
+
+# ── Request endpoints (token required, scoped to workspace) ──
 
 @app.post("/request", response_model=RequestStatus)
 def submit_request(req: AgentRequest, background_tasks: BackgroundTasks,
                    user: dict = Depends(get_current_user)):
-    """Submit a user request. Returns immediately with request_id."""
-    user_id = user["user_id"]
-    workspace = DATA_DIR / user_id
-    if not workspace.exists():
-        raise HTTPException(404, f"User workspace not found: {user_id}")
+    """Submit a text request to a workspace."""
+    workspace_id = req.workspace_id
+    if not workspace_id or not check_permission(workspace_id, user["user_id"], "edit"):
+        raise HTTPException(403, "No edit permission for this workspace")
+    ws_dir = get_workspace_dir(workspace_id)
+    if not ws_dir.exists():
+        raise HTTPException(404, "Workspace not found")
 
     request_id = datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6]
     now = datetime.now().isoformat()
@@ -349,7 +495,7 @@ def submit_request(req: AgentRequest, background_tasks: BackgroundTasks,
     with _lock:
         _requests[request_id] = entry
 
-    background_tasks.add_task(_run_agent_task, request_id, user_id,
+    background_tasks.add_task(_run_agent_task, request_id, workspace_id,
                               req.request_text, req.language)
 
     return RequestStatus(**_status_filter(entry))
@@ -358,15 +504,18 @@ def submit_request(req: AgentRequest, background_tasks: BackgroundTasks,
 @app.post("/request/voice", response_model=RequestStatus)
 async def submit_voice_request(
     audio: UploadFile = File(...),
+    workspace_id: str = Form(""),
     language: str = Form("zh-Hans"),
     background_tasks: BackgroundTasks = BackgroundTasks(),
     user: dict = Depends(get_current_user),
 ):
-    """Submit a voice request. Server transcribes via Whisper, then runs agent."""
+    """Submit a voice request to a workspace."""
     user_id = user["user_id"]
-    workspace = DATA_DIR / user_id
-    if not workspace.exists():
-        raise HTTPException(404, f"User workspace not found: {user_id}")
+    if not workspace_id or not check_permission(workspace_id, user_id, "edit"):
+        raise HTTPException(403, "No edit permission for this workspace")
+    ws_dir = get_workspace_dir(workspace_id)
+    if not ws_dir.exists():
+        raise HTTPException(404, "Workspace not found")
 
     # Read audio
     audio_bytes = await audio.read()
@@ -408,7 +557,7 @@ async def submit_voice_request(
     with _lock:
         _requests[request_id] = entry
 
-    background_tasks.add_task(_run_agent_task, request_id, user_id,
+    background_tasks.add_task(_run_agent_task, request_id, workspace_id,
                               request_text, language)
 
     # Return status with transcribed text in summary so app can show it
@@ -451,30 +600,32 @@ def undo_request_endpoint(request_id: str, user: dict = Depends(get_current_user
     return {"status": "ok", "request_id": request_id}
 
 
-# ── Workspace endpoints (token required) ──
+# ── Workspace data endpoints (token required, scoped to workspace_id) ──
 
-@app.get("/workspace")
-def get_workspace(user: dict = Depends(get_current_user)):
-    """Get current workspace data for the authenticated user."""
-    user_id = user["user_id"]
-    workspace = DATA_DIR / user_id
-    if not workspace.exists():
-        raise HTTPException(404, f"Workspace not found")
+@app.get("/workspaces/{workspace_id}/data")
+def api_get_workspace_data(workspace_id: str, user: dict = Depends(get_current_user)):
+    """Get workspace CSV data (items + shopping)."""
+    if not check_permission(workspace_id, user["user_id"], "view"):
+        raise HTTPException(403, "Not a member")
+    ws_dir = get_workspace_dir(workspace_id)
+    if not ws_dir.exists():
+        raise HTTPException(404, "Workspace not found")
     return {
-        "user_id": user_id,
-        "items": _read_csv_as_dicts(workspace / "items.csv"),
-        "shopping": _read_csv_as_dicts(workspace / "shopping.csv"),
+        "workspace_id": workspace_id,
+        "items": _read_csv_as_dicts(ws_dir / "items.csv"),
+        "shopping": _read_csv_as_dicts(ws_dir / "shopping.csv"),
     }
 
 
-@app.post("/workspace/sync")
-def sync_workspace(data: WorkspaceData, user: dict = Depends(get_current_user)):
-    """Upload workspace from device. Diff-merges with server state and records as atomic history."""
-    user_id = user["user_id"]
-    workspace = DATA_DIR / user_id
-    workspace.mkdir(parents=True, exist_ok=True)
+@app.post("/workspaces/{workspace_id}/sync")
+def api_sync_workspace_data(workspace_id: str, data: WorkspaceData,
+                            user: dict = Depends(get_current_user)):
+    """Upload workspace data from device."""
+    if not check_permission(workspace_id, user["user_id"], "edit"):
+        raise HTTPException(403, "No edit permission")
+    ws_dir = get_workspace_dir(workspace_id)
+    ws_dir.mkdir(parents=True, exist_ok=True)
 
-    # Compute diff before overwriting (for history)
     from app.diff_checker import diff_csv
     import tempfile, shutil
 
@@ -482,8 +633,7 @@ def sync_workspace(data: WorkspaceData, user: dict = Depends(get_current_user)):
     for fname, rows in [("items.csv", data.items), ("shopping.csv", data.shopping)]:
         if not rows:
             continue
-        server_path = workspace / fname
-        # Write incoming data to temp file to diff against server
+        server_path = ws_dir / fname
         with tempfile.NamedTemporaryFile(mode="w", suffix=".csv", delete=False, encoding="utf-8") as tmp:
             import csv as csvmod
             w = csvmod.DictWriter(tmp, fieldnames=rows[0].keys())
@@ -495,48 +645,39 @@ def sync_workspace(data: WorkspaceData, user: dict = Depends(get_current_user)):
                 d = diff_csv(server_path, tmp_path)
                 if d["has_changes"]:
                     diffs.append(d)
-            # Apply: overwrite server file
             shutil.move(str(tmp_path), str(server_path))
         except Exception:
             tmp_path.unlink(missing_ok=True)
             raise
 
-    # Stamp updated_at on changed items
-    from app.main import stamp_updated_at
-    # For sync, stamp against the just-written file (all incoming changes get server timestamp)
-
-    # Regenerate metadata
     from app.csv_metadata import write_metadata_files
-    write_metadata_files(workspace)
+    write_metadata_files(ws_dir)
 
     return {
         "status": "ok",
-        "user_id": user_id,
+        "workspace_id": workspace_id,
         "diffs_applied": len(diffs),
-        "diff_summary": format_diff_text(diffs) if diffs else "No changes.",
     }
 
 
-# ── Snapshot endpoints (token required) ──
+# ── Snapshot endpoints (scoped to workspace_id) ──
 
-@app.get("/snapshots")
-def get_snapshots(user: dict = Depends(get_current_user)):
-    """List available daily snapshots (newest first)."""
-    user_id = user["user_id"]
-    workspace = DATA_DIR / user_id
-    if not workspace.exists():
-        raise HTTPException(404, "Workspace not found")
-    return {"user_id": user_id, "snapshots": list_snapshots(user_id)}
+@app.get("/workspaces/{workspace_id}/snapshots")
+def api_get_snapshots(workspace_id: str, user: dict = Depends(get_current_user)):
+    """List available daily snapshots for a workspace."""
+    if not check_permission(workspace_id, user["user_id"], "view"):
+        raise HTTPException(403, "Not a member")
+    # Snapshots use workspace_id as the "user_id" for snapshot_manager
+    return {"workspace_id": workspace_id, "snapshots": list_snapshots(f"workspaces/{workspace_id}")}
 
 
-@app.post("/snapshots/restore")
-def restore_snapshot_endpoint(req: RestoreRequest, user: dict = Depends(get_current_user)):
-    """Restore workspace from a daily snapshot. Nuclear overwrite."""
-    user_id = user["user_id"]
-    workspace = DATA_DIR / user_id
-    if not workspace.exists():
-        raise HTTPException(404, "Workspace not found")
-    ok = restore_snapshot(user_id, req.date)
+@app.post("/workspaces/{workspace_id}/snapshots/restore")
+def api_restore_snapshot(workspace_id: str, req: RestoreRequest,
+                         user: dict = Depends(get_current_user)):
+    """Restore workspace from a daily snapshot."""
+    if not check_permission(workspace_id, user["user_id"], "edit"):
+        raise HTTPException(403, "No edit permission")
+    ok = restore_snapshot(f"workspaces/{workspace_id}", req.date)
     if not ok:
         raise HTTPException(404, f"Snapshot not found: {req.date}")
     return {"status": "ok", "user_id": user_id, "restored_to": req.date}

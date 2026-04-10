@@ -27,9 +27,6 @@ Camera captures grocery bags, fridge contents, receipts, packages → vision API
 #### P1: Receipt parsing → auto-add
 Photograph a grocery receipt → OCR extracts items + quantities + prices → bulk-add to inventory. Use OpenAI vision or dedicated receipt OCR.
 
-#### P1: Voice — mixed language support
-Remove single-language hint to Whisper. Users mix Chinese + English ("我买了milk"). Let Whisper auto-detect.
-
 #### P1: Voice — retry on failure
 Show clear error + "Try Again" button when transcription fails. Currently: error text appears, user must dismiss and start over.
 

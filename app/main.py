@@ -102,11 +102,17 @@ def read_log_text(req_dir: Path) -> str:
 
 
 def load_workspace(user_id: str) -> Path:
+    """Load workspace directory. Supports both workspace IDs (ws_xxx) and legacy user IDs."""
+    # New-style: workspace in data/workspaces/
+    ws = DATA_DIR / "workspaces" / user_id
+    if ws.exists():
+        return ws
+    # Legacy: data/{user_id}
     ws = DATA_DIR / user_id
-    if not ws.exists():
-        print(f"ERROR: workspace not found: {ws}")
-        sys.exit(1)
-    return ws
+    if ws.exists():
+        return ws
+    print(f"ERROR: workspace not found: {user_id}")
+    sys.exit(1)
 
 
 # ── Deterministic updated_at ──
