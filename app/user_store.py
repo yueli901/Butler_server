@@ -213,6 +213,7 @@ def register(email: str, password: str, name: str = "") -> dict | None:
         "verification_code": code,
         "verification_expires": (datetime.now() + timedelta(minutes=CODE_EXPIRY_MINUTES)).isoformat(),
         "created_at": datetime.now().isoformat(),
+        "terms_accepted_at": datetime.now().isoformat(),  # Legal: user agreed to Terms + Privacy Policy
     }
 
     users[email] = user
