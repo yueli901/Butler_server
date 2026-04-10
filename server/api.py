@@ -790,18 +790,22 @@ def api_restore_snapshot(workspace_id: str, req: RestoreRequest,
 @app.on_event("startup")
 async def startup():
     """Test SMTP + start daily scheduler."""
-    # Test SMTP connection
+    # Test SMTP connection (in thread to avoid blocking async loop)
     from app.config import SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS
     if SMTP_USER and SMTP_PASS:
-        import smtplib
-        try:
-            s = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=10)
-            s.starttls()
-            s.login(SMTP_USER, SMTP_PASS)
-            s.quit()
-            print(f"[startup] SMTP OK ({SMTP_USER} via {SMTP_HOST})")
-        except Exception as e:
-            print(f"[startup] SMTP FAILED: {e}")
+        def _test_smtp():
+            import smtplib
+            try:
+                s = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15)
+                s.ehlo()
+                s.starttls()
+                s.ehlo()
+                s.login(SMTP_USER, SMTP_PASS)
+                s.quit()
+                print(f"[startup] SMTP OK ({SMTP_USER} via {SMTP_HOST})")
+            except Exception as e:
+                print(f"[startup] SMTP FAILED: {e}")
+        threading.Thread(target=_test_smtp, daemon=True).start()
     else:
         print("[startup] SMTP not configured — verification codes will print to console")
 
