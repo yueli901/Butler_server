@@ -63,8 +63,13 @@ def _generate_id() -> str:
     return f"ws_{secrets.token_hex(8)}"
 
 
-def _generate_invite_code() -> str:
-    return secrets.token_urlsafe(24)
+def _generate_invite_code(method: str = "qr") -> str:
+    """Generate invite code. QR/email links use long token. Manual entry uses short readable code."""
+    if method == "email":
+        return secrets.token_urlsafe(24)  # Long, embedded in URL
+    # Short, human-readable: 8 chars, no ambiguous characters (0/O, 1/l/I)
+    alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+    return "".join(secrets.choice(alphabet) for _ in range(8))
 
 
 # ── CRUD ──
@@ -235,7 +240,7 @@ def create_invite(workspace_id: str, user_id: str, method: str = "qr") -> dict |
     if not _is_owner(ws, user_id):
         return None
 
-    code = _generate_invite_code()
+    code = _generate_invite_code(method)
     invite = {
         "code": code,
         "workspace_id": workspace_id,
