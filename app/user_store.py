@@ -71,16 +71,24 @@ def _make_user_id(email: str) -> str:
 
 # ── Email ──
 
-def _send_email(to: str, subject: str, body: str) -> bool:
-    """Send email via SMTP. Returns True on success."""
+def _send_email(to: str, subject: str, html: str, plain: str = "") -> bool:
+    """Send HTML email via SMTP. Falls back to plain text. Returns True on success."""
     if not SMTP_USER or not SMTP_PASS:
-        print(f"[email] SMTP not configured — would send to {to}: {subject} / {body}")
-        return True  # Pretend success for dev/testing
+        print(f"[email] SMTP not configured — would send to {to}: {subject}")
+        return True
 
-    msg = MIMEText(body, "plain", "utf-8")
+    from email.mime.multipart import MIMEMultipart
+
+    msg = MIMEMultipart("alternative")
     msg["Subject"] = subject
     msg["From"] = SMTP_FROM
     msg["To"] = to
+
+    # Plain text fallback
+    if plain:
+        msg.attach(MIMEText(plain, "plain", "utf-8"))
+    # HTML version (preferred by email clients)
+    msg.attach(MIMEText(html, "html", "utf-8"))
 
     try:
         with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as server:
@@ -94,20 +102,63 @@ def _send_email(to: str, subject: str, body: str) -> bool:
         return False
 
 
+def _email_template(title: str, code: str, message: str, footer: str) -> str:
+    """Generate a clean HTML email template."""
+    return f"""<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+<body style="margin:0; padding:0; background-color:#f5f5f5; font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;">
+  <table width="100%" cellpadding="0" cellspacing="0" style="background-color:#f5f5f5; padding:40px 20px;">
+    <tr><td align="center">
+      <table width="100%" cellpadding="0" cellspacing="0" style="max-width:460px; background-color:#ffffff; border-radius:16px; overflow:hidden; box-shadow:0 2px 8px rgba(0,0,0,0.06);">
+        <!-- Header -->
+        <tr><td style="background:linear-gradient(135deg, #4A90D9 0%, #357ABD 100%); padding:32px 32px 24px; text-align:center;">
+          <div style="font-size:28px; margin-bottom:8px;">📦</div>
+          <div style="color:#ffffff; font-size:22px; font-weight:700; letter-spacing:-0.3px;">Butler</div>
+        </td></tr>
+        <!-- Body -->
+        <tr><td style="padding:32px;">
+          <h2 style="margin:0 0 8px; font-size:20px; font-weight:600; color:#1a1a1a;">{title}</h2>
+          <p style="margin:0 0 24px; font-size:15px; color:#555; line-height:1.5;">{message}</p>
+          <!-- Code box -->
+          <div style="background-color:#f0f4f8; border-radius:12px; padding:20px; text-align:center; margin-bottom:24px;">
+            <div style="font-size:36px; font-weight:700; letter-spacing:8px; color:#1a1a1a; font-family:'SF Mono', 'Menlo', 'Courier New', monospace;">{code}</div>
+            <div style="font-size:13px; color:#888; margin-top:8px;">Expires in {CODE_EXPIRY_MINUTES} minutes</div>
+          </div>
+        </td></tr>
+        <!-- Footer -->
+        <tr><td style="padding:0 32px 32px;">
+          <div style="border-top:1px solid #eee; padding-top:16px;">
+            <p style="margin:0; font-size:12px; color:#999; line-height:1.5;">{footer}</p>
+          </div>
+        </td></tr>
+      </table>
+    </td></tr>
+  </table>
+</body>
+</html>"""
+
+
 def _send_verification_email(email: str, code: str) -> bool:
-    return _send_email(
-        to=email,
-        subject="Butler — Verify your email",
-        body=f"Your verification code is: {code}\n\nThis code expires in {CODE_EXPIRY_MINUTES} minutes.\n\nIf you didn't create a Butler account, you can ignore this email.",
+    html = _email_template(
+        title="Verify your email",
+        code=code,
+        message="Enter this code in the Butler app to activate your account.",
+        footer="If you didn't create a Butler account, you can safely ignore this email.",
     )
+    plain = f"Your Butler verification code is: {code}\nExpires in {CODE_EXPIRY_MINUTES} minutes."
+    return _send_email(to=email, subject="Butler — Verify your email", html=html, plain=plain)
 
 
 def _send_reset_email(email: str, code: str) -> bool:
-    return _send_email(
-        to=email,
-        subject="Butler — Password reset",
-        body=f"Your password reset code is: {code}\n\nThis code expires in {CODE_EXPIRY_MINUTES} minutes.\n\nIf you didn't request a password reset, you can ignore this email.",
+    html = _email_template(
+        title="Reset your password",
+        code=code,
+        message="Enter this code in the Butler app to set a new password.",
+        footer="If you didn't request a password reset, you can safely ignore this email.",
     )
+    plain = f"Your Butler password reset code is: {code}\nExpires in {CODE_EXPIRY_MINUTES} minutes."
+    return _send_email(to=email, subject="Butler — Password reset", html=html, plain=plain)
 
 
 # ── Workspace ──
