@@ -620,7 +620,15 @@ def api_get_workspace_data(workspace_id: str, user: dict = Depends(get_current_u
 @app.post("/workspaces/{workspace_id}/sync")
 def api_sync_workspace_data(workspace_id: str, data: WorkspaceData,
                             user: dict = Depends(get_current_user)):
-    """Upload workspace data. Row-level merge: newer updated_at wins per row."""
+    """Upload workspace data. Version-based conflict detection per row.
+
+    For each item row:
+    - Client sends _version it read. Server compares with current _version.
+    - Same version → client change accepted, version incremented.
+    - Client version < server version → CONFLICT. Server keeps its version.
+      Client's change is logged to conflict_log.jsonl for user review.
+    - New item (not on server) → accepted, version set to 1.
+    """
     if not check_permission(workspace_id, user["user_id"], "edit"):
         raise HTTPException(403, "No edit permission")
     ws_dir = get_workspace_dir(workspace_id)
@@ -630,43 +638,61 @@ def api_sync_workspace_data(workspace_id: str, data: WorkspaceData,
     from app.diff_checker import read_csv_rows
     import csv as csvmod
 
-    conflicts = 0
-    merged_count = 0
+    accepted = 0
+    conflicts = []
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     with WorkspaceLock(ws_dir):
-        # Merge items.csv — row-level by name, newer updated_at wins
         if data.items:
             server_path = ws_dir / "items.csv"
             server_rows = read_csv_rows(server_path) if server_path.exists() else []
             server_by_name = {r.get("name", ""): r for r in server_rows if r.get("name")}
             incoming_by_name = {r.get("name", ""): r for r in data.items if r.get("name")}
 
-            merged = dict(server_by_name)  # Start with server state
+            merged = dict(server_by_name)
+
             for name, incoming_row in incoming_by_name.items():
                 server_row = server_by_name.get(name)
-                if not server_row:
-                    merged[name] = incoming_row  # New item from client
-                    merged_count += 1
-                else:
-                    # Compare updated_at — newer wins
-                    server_ts = server_row.get("updated_at", "")
-                    incoming_ts = incoming_row.get("updated_at", "")
-                    if incoming_ts >= server_ts:
-                        merged[name] = incoming_row  # Client is newer
-                        merged_count += 1
-                    else:
-                        conflicts += 1  # Server is newer, keep server version
 
-            # Write merged result
+                if not server_row:
+                    # New item from client
+                    incoming_row["_version"] = "1"
+                    incoming_row["updated_at"] = now
+                    merged[name] = incoming_row
+                    accepted += 1
+                else:
+                    client_ver = int(incoming_row.get("_version", "0") or "0")
+                    server_ver = int(server_row.get("_version", "0") or "0")
+
+                    if client_ver >= server_ver:
+                        # Client is up-to-date or newer — accept change
+                        incoming_row["_version"] = str(server_ver + 1)
+                        incoming_row["updated_at"] = now
+                        merged[name] = incoming_row
+                        accepted += 1
+                    else:
+                        # CONFLICT: server has newer version
+                        # Server wins, but log the client's rejected change
+                        conflicts.append({
+                            "item": name,
+                            "client_version": client_ver,
+                            "server_version": server_ver,
+                            "client_wanted": {k: v for k, v in incoming_row.items() if k not in ("_version", "updated_at")},
+                            "server_kept": {k: v for k, v in server_row.items() if k not in ("_version", "updated_at")},
+                        })
+
+            # Write merged items
             merged_rows = list(merged.values())
             if merged_rows:
                 fieldnames = list(merged_rows[0].keys())
+                if "_version" not in fieldnames:
+                    fieldnames.append("_version")
                 with open(server_path, "w", newline="", encoding="utf-8") as f:
                     w = csvmod.DictWriter(f, fieldnames=fieldnames)
                     w.writeheader()
                     w.writerows(merged_rows)
 
-        # Merge shopping.csv — simpler: client version wins (no updated_at on shopping)
+        # Shopping: client wins (no versioning)
         if data.shopping:
             server_path = ws_dir / "shopping.csv"
             with open(server_path, "w", newline="", encoding="utf-8") as f:
@@ -674,15 +700,48 @@ def api_sync_workspace_data(workspace_id: str, data: WorkspaceData,
                 w.writeheader()
                 w.writerows(data.shopping)
 
+    # Log conflicts to workspace conflict log
+    if conflicts:
+        conflict_log_path = ws_dir / "conflict_log.jsonl"
+        with open(conflict_log_path, "a", encoding="utf-8") as f:
+            for c in conflicts:
+                entry = {
+                    "timestamp": now,
+                    "user_id": user["user_id"],
+                    "user_email": user.get("email", ""),
+                    **c,
+                }
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
     from app.csv_metadata import write_metadata_files
     write_metadata_files(ws_dir)
 
     return {
-        "status": "ok",
+        "status": "ok" if not conflicts else "conflicts",
         "workspace_id": workspace_id,
-        "merged_rows": merged_count,
-        "conflicts_server_kept": conflicts,
+        "accepted": accepted,
+        "conflicts": [
+            {"item": c["item"],
+             "your_change": c["client_wanted"].get("quantity", "?"),
+             "server_value": c["server_kept"].get("quantity", "?")}
+            for c in conflicts
+        ],
     }
+
+
+@app.get("/workspaces/{workspace_id}/conflicts")
+def api_get_conflicts(workspace_id: str, limit: int = 50,
+                      user: dict = Depends(get_current_user)):
+    """Get recent sync conflicts for a workspace."""
+    if not check_permission(workspace_id, user["user_id"], "view"):
+        raise HTTPException(403, "Not a member")
+    ws_dir = get_workspace_dir(workspace_id)
+    log_path = ws_dir / "conflict_log.jsonl"
+    if not log_path.exists():
+        return []
+    lines = log_path.read_text(encoding="utf-8").strip().split("\n")
+    entries = [json.loads(line) for line in lines if line.strip()]
+    return entries[-limit:]  # Most recent
 
 
 # ── Snapshot endpoints (scoped to workspace_id) ──

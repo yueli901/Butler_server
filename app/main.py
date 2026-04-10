@@ -143,7 +143,7 @@ class WorkspaceLock:
 # ── Deterministic updated_at ──
 
 def stamp_updated_at(before_dir: Path, after_dir: Path):
-    """Stamp updated_at on any items.csv rows that changed, using server time."""
+    """Stamp updated_at and increment _version on any items.csv rows that changed."""
     items_path = after_dir / "items.csv"
     if not items_path.exists():
         return
@@ -161,22 +161,41 @@ def stamp_updated_at(before_dir: Path, after_dir: Path):
         name = row.get("name", "")
         if not name:
             continue
+
+        # Ensure _version exists
+        if "_version" not in row:
+            row["_version"] = "0"
+
         old = before_keyed.get(name)
         if old is None:
+            # New row
             row["updated_at"] = now
+            row["_version"] = "1"
             changed = True
         else:
+            # Compare all fields except updated_at and _version
+            row_changed = False
             for k in row:
-                if k == "updated_at":
+                if k in ("updated_at", "_version"):
                     continue
                 if row.get(k, "") != old.get(k, ""):
-                    row["updated_at"] = now
-                    changed = True
+                    row_changed = True
                     break
+            if row_changed:
+                row["updated_at"] = now
+                old_ver = int(old.get("_version", "0") or "0")
+                row["_version"] = str(old_ver + 1)
+                changed = True
+            else:
+                # Preserve existing version
+                row["_version"] = old.get("_version", "0") or "0"
 
     if changed:
         import csv
         fieldnames = list(after_rows[0].keys())
+        # Ensure _version is in fieldnames
+        if "_version" not in fieldnames:
+            fieldnames.append("_version")
         with open(items_path, "w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=fieldnames)
             w.writeheader()

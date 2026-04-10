@@ -48,7 +48,7 @@ def _init_workspace_data(workspace_id: str):
     items = d / "items.csv"
     if not items.exists():
         items.write_text(
-            "name,quantity,unit,location,expiry_date,low_stock_threshold,category,tags,updated_at,notes\n",
+            "name,quantity,unit,location,expiry_date,low_stock_threshold,category,tags,updated_at,notes,_version\n",
             encoding="utf-8")
 
     shopping = d / "shopping.csv"
