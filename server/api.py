@@ -30,7 +30,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Depends, Header, UploadFile, File, Form
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Depends, Header, UploadFile, File, Form, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -54,6 +54,35 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 # In-memory request tracker (MVP — would be DB in production)
 _requests: dict[str, dict] = {}
 _lock = threading.Lock()
+
+
+# ── Rate limiting ──
+
+_rate_limits: dict[str, list[float]] = {}  # IP → list of timestamps
+RATE_LIMIT_WINDOW = 60  # seconds
+RATE_LIMIT_MAX = 5  # attempts per window
+
+
+def _get_client_ip(request: Request) -> str:
+    """Get real client IP, accounting for nginx proxy."""
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _check_rate_limit(request: Request):
+    """Raise 429 if IP exceeds login attempt limit."""
+    import time
+    ip = _get_client_ip(request)
+    now = time.time()
+    with _lock:
+        attempts = _rate_limits.get(ip, [])
+        attempts = [t for t in attempts if now - t < RATE_LIMIT_WINDOW]
+        if len(attempts) >= RATE_LIMIT_MAX:
+            raise HTTPException(429, "Too many attempts. Try again in a minute.")
+        attempts.append(now)
+        _rate_limits[ip] = attempts
 
 
 # ── Auth dependency ──
@@ -214,8 +243,9 @@ def health():
 
 
 @app.post("/auth/register")
-def auth_register(req: AuthRegisterRequest):
-    """Step 1: Register. Sends verification code to email. Account not active until verified."""
+def auth_register(req: AuthRegisterRequest, request: Request):
+    """Step 1: Register. Sends verification code to email."""
+    _check_rate_limit(request)
     result = user_register(req.email, req.password, req.name)
     if not result:
         raise HTTPException(409, "Email already registered and verified")
@@ -223,8 +253,9 @@ def auth_register(req: AuthRegisterRequest):
 
 
 @app.post("/auth/verify")
-def auth_verify(req: AuthVerifyRequest):
-    """Step 2: Verify email with 6-digit code. Returns token + user_id on success."""
+def auth_verify(req: AuthVerifyRequest, request: Request):
+    """Step 2: Verify email with 6-digit code."""
+    _check_rate_limit(request)
     result = verify_email(req.email, req.code)
     if not result:
         raise HTTPException(400, "Invalid or expired verification code")
@@ -232,8 +263,9 @@ def auth_verify(req: AuthVerifyRequest):
 
 
 @app.post("/auth/resend-code")
-def auth_resend_code(req: AuthForgotPasswordRequest):
-    """Resend verification code for an unverified account."""
+def auth_resend_code(req: AuthForgotPasswordRequest, request: Request):
+    """Resend verification code."""
+    _check_rate_limit(request)
     ok = resend_verification(req.email)
     if not ok:
         raise HTTPException(404, "No pending verification for this email")
@@ -241,8 +273,9 @@ def auth_resend_code(req: AuthForgotPasswordRequest):
 
 
 @app.post("/auth/login")
-def auth_login(req: AuthLoginRequest):
-    """Login with email + password. Rejects unverified accounts."""
+def auth_login(req: AuthLoginRequest, request: Request):
+    """Login with email + password."""
+    _check_rate_limit(request)
     result = user_login(req.email, req.password)
     if not result:
         raise HTTPException(401, "Invalid email or password, or account not verified")
@@ -250,15 +283,17 @@ def auth_login(req: AuthLoginRequest):
 
 
 @app.post("/auth/forgot-password")
-def auth_forgot_password(req: AuthForgotPasswordRequest):
-    """Send password reset code to email. Always returns 200 (don't reveal if email exists)."""
+def auth_forgot_password(req: AuthForgotPasswordRequest, request: Request):
+    """Send password reset code to email."""
+    _check_rate_limit(request)
     request_password_reset(req.email)
     return {"status": "ok", "message": "If this email is registered, a reset code has been sent"}
 
 
 @app.post("/auth/reset-password")
-def auth_reset_password(req: AuthResetPasswordRequest):
-    """Reset password with code. Returns token + user_id on success."""
+def auth_reset_password(req: AuthResetPasswordRequest, request: Request):
+    """Reset password with code."""
+    _check_rate_limit(request)
     result = reset_password(req.email, req.code, req.new_password)
     if not result:
         raise HTTPException(400, "Invalid or expired reset code")
