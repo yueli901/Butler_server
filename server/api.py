@@ -597,23 +597,84 @@ def get_request_status(request_id: str, user: dict = Depends(get_current_user)):
         entry = _requests.get(request_id)
     if not entry:
         raise HTTPException(404, "Request not found")
-    if entry.get("user_id") != user["user_id"]:
-        raise HTTPException(403, "Not your request")
+    # Check: user must be a member of the workspace this request belongs to
+    ws_id = entry.get("user_id", "")  # user_id field stores workspace_id
+    if ws_id and not check_permission(ws_id, user["user_id"], "view"):
+        raise HTTPException(403, "Not a member of this workspace")
     return RequestStatus(**_status_filter(entry))
 
 
+@app.get("/workspaces/{workspace_id}/history")
+def list_workspace_history(workspace_id: str, limit: int = 50,
+                           user: dict = Depends(get_current_user)):
+    """List all requests for a workspace (from all users). Includes on-disk + in-memory."""
+    if not check_permission(workspace_id, user["user_id"], "view"):
+        raise HTTPException(403, "Not a member")
+
+    entries = []
+
+    # In-memory (active/recent)
+    with _lock:
+        for e in _requests.values():
+            if e.get("user_id") == workspace_id:
+                entries.append({k: v for k, v in e.items() if k != "language"})
+
+    # On-disk (completed, persisted)
+    seen_ids = {e.get("request_id") for e in entries}
+    if REQUESTS_DIR.exists():
+        for req_dir in sorted(REQUESTS_DIR.iterdir(), reverse=True):
+            if len(entries) >= limit:
+                break
+            result_path = req_dir / "result.json"
+            request_path = req_dir / "request.json"
+            if not request_path.exists():
+                continue
+            try:
+                meta = json.loads(request_path.read_text(encoding="utf-8"))
+                if meta.get("user") != workspace_id:
+                    continue
+                rid = meta.get("id", req_dir.name)
+                if rid in seen_ids:
+                    continue
+
+                entry = {
+                    "request_id": rid,
+                    "user_id": workspace_id,
+                    "request_text": meta.get("request", ""),
+                    "requested_by": meta.get("requested_by", ""),
+                    "created_at": meta.get("created", ""),
+                }
+
+                if result_path.exists():
+                    result = json.loads(result_path.read_text(encoding="utf-8"))
+                    entry["status"] = "completed" if result.get("all_steps_done") else "failed"
+                    entry["message"] = result.get("message", "")
+                    entry["summary"] = result.get("plan", {}).get("intent", "")
+                    entry["diff_text"] = format_diff_text(result.get("diff", []))
+                    entry["timing_ms"] = result.get("total_ms", 0)
+                    entry["completed_at"] = entry["created_at"]  # Approximate
+                else:
+                    entry["status"] = "unknown"
+
+                entries.append(entry)
+            except (json.JSONDecodeError, Exception):
+                continue
+
+    entries.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+    return entries[:limit]
+
+
+# Keep legacy endpoint for backward compatibility
 @app.get("/requests")
 def list_requests(limit: int = 20, user: dict = Depends(get_current_user)):
-    """List recent requests for the authenticated user."""
-    user_id = user["user_id"]
+    """Legacy — list recent requests from in-memory tracker."""
     with _lock:
-        user_requests = [
+        all_entries = [
             {k: v for k, v in e.items() if k != "language"}
             for e in _requests.values()
-            if e.get("user_id") == user_id
         ]
-    user_requests.sort(key=lambda x: x.get("created_at", ""), reverse=True)
-    return user_requests[:limit]
+    all_entries.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+    return all_entries[:limit]
 
 
 @app.post("/request/{request_id}/undo")
