@@ -30,7 +30,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Depends, Header, UploadFile, File, Form, Request
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Depends, Header, UploadFile, File, Form, Request, WebSocket, WebSocketDisconnect, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -47,6 +47,7 @@ from app.user_store import (register as user_register, login as user_login,
                              resend_verification, request_password_reset,
                              reset_password)
 from app.transcriber import transcribe as whisper_transcribe
+from app.ws_manager import ws_manager
 from app.workspace_store import (
     create_workspace, list_user_workspaces, rename_workspace,
     delete_workspace, leave_workspace, remove_member, get_workspace_dir,
@@ -193,21 +194,39 @@ def _write_csv_from_dicts(path: Path, rows: list[dict]):
         w.writerows(rows)
 
 
+def _ws_broadcast_sync(workspace_id: str, msg_type: str, **kwargs):
+    """Broadcast WebSocket message from a sync (non-async) context."""
+    try:
+        loop = asyncio.get_event_loop()
+        if loop.is_running():
+            asyncio.run_coroutine_threadsafe(
+                ws_manager.broadcast(workspace_id, {"type": msg_type, "workspace_id": workspace_id, **kwargs}),
+                loop
+            )
+    except RuntimeError:
+        pass  # No event loop — server shutting down or test mode
+
+
 def _run_agent_task(request_id: str, workspace_id: str, request_text: str, language: str):
     """Background task — runs the full agent workflow. One agent per workspace at a time."""
     ws_agent_lock = _get_workspace_agent_lock(workspace_id)
 
-    # Wait for any other agent on this workspace to finish
     ws_agent_lock.acquire()
 
     with _lock:
         _requests[request_id]["status"] = "running"
         _requests[request_id]["stage"] = "planning"
 
+    # Broadcast status change via WebSocket
+    _ws_broadcast_sync(workspace_id, "request_status_changed",
+                       request_id=request_id, status="running", stage="planning")
+
     def on_stage(stage: str):
         with _lock:
             if request_id in _requests:
                 _requests[request_id]["stage"] = stage
+        _ws_broadcast_sync(workspace_id, "request_status_changed",
+                           request_id=request_id, status="running", stage=stage)
 
     try:
         with _lock:
@@ -247,6 +266,15 @@ def _run_agent_task(request_id: str, workspace_id: str, request_text: str, langu
                     if d.get("has_changes"):
                         entry["changed_files"].append(d.get("file", ""))
 
+        # Broadcast completion + data changed
+        status = "completed" if entry.get("status") == "completed" else "failed"
+        _ws_broadcast_sync(workspace_id, "request_status_changed",
+                           request_id=request_id, status=status,
+                           message=entry.get("message", ""),
+                           summary=entry.get("summary", ""))
+        if status == "completed":
+            _ws_broadcast_sync(workspace_id, "workspace_data_changed")
+
     except Exception as e:
         with _lock:
             entry = _requests[request_id]
@@ -255,6 +283,9 @@ def _run_agent_task(request_id: str, workspace_id: str, request_text: str, langu
             entry["summary"] = str(e)
             entry["message"] = traceback.format_exc()[:500]
             entry["completed_at"] = datetime.now().isoformat()
+        _ws_broadcast_sync(workspace_id, "request_status_changed",
+                           request_id=request_id, status="failed",
+                           message=str(e))
 
     finally:
         ws_agent_lock.release()
@@ -458,6 +489,7 @@ def api_join_workspace(req: JoinRequest, user: dict = Depends(get_current_user))
     result = accept_invite(req.code, user["user_id"])
     if not result:
         raise HTTPException(400, "Invalid or expired invite code")
+    _ws_broadcast_sync(result.get("workspace_id", ""), "workspace_members_changed")
     return result
 
 
@@ -742,6 +774,7 @@ def undo_request_endpoint(request_id: str, user: dict = Depends(get_current_user
     ok = undo_request(request_id)
     if not ok:
         raise HTTPException(404, "Request not found or no pre-snapshot available")
+    _ws_broadcast_sync(workspace_id, "workspace_data_changed", changed_by="undo")
     return {"status": "ok", "request_id": request_id}
 
 
@@ -936,6 +969,9 @@ def api_sync_workspace_data(workspace_id: str, data: WorkspaceData,
     from app.csv_metadata import write_metadata_files
     write_metadata_files(ws_dir)
 
+    # Broadcast data change to all connected clients (except the one who synced)
+    _ws_broadcast_sync(workspace_id, "workspace_data_changed", changed_by=user.get("email", ""))
+
     return {
         "status": "ok" if not conflicts else "conflicts",
         "workspace_id": workspace_id,
@@ -985,10 +1021,70 @@ def api_restore_snapshot(workspace_id: str, req: RestoreRequest,
     ok = restore_snapshot(f"workspaces/{workspace_id}", req.date)
     if not ok:
         raise HTTPException(404, f"Snapshot not found: {req.date}")
+    _ws_broadcast_sync(workspace_id, "workspace_data_changed", changed_by="restore")
     return {"status": "ok", "workspace_id": workspace_id, "restored_to": req.date}
 
 
 # ── Startup ──
+
+# ── WebSocket ──
+
+@app.websocket("/ws")
+async def websocket_endpoint(websocket: WebSocket, token: str = Query("")):
+    """WebSocket for real-time push notifications. Connect with ?token=xxx."""
+    # Validate token
+    user = validate_token(token)
+    if not user:
+        await websocket.close(code=4001, reason="Invalid token")
+        return
+
+    client = None
+    try:
+        # Accept connection — client will send subscribe messages
+        await websocket.accept()
+
+        while True:
+            data = await websocket.receive_text()
+            try:
+                msg = json.loads(data)
+            except json.JSONDecodeError:
+                continue
+
+            msg_type = msg.get("type")
+
+            if msg_type == "subscribe_workspace":
+                ws_id = msg.get("workspace_id", "")
+                if ws_id and check_permission(ws_id, user["user_id"], "view"):
+                    # Disconnect from previous workspace if any
+                    if client:
+                        await ws_manager.disconnect(client)
+                    client = await ws_manager.connect(websocket, ws_id, user["user_id"])
+                    await websocket.send_text(json.dumps({
+                        "type": "subscribed",
+                        "workspace_id": ws_id,
+                    }))
+                else:
+                    await websocket.send_text(json.dumps({
+                        "type": "error",
+                        "message": "No access to workspace",
+                    }))
+
+            elif msg_type == "unsubscribe":
+                if client:
+                    await ws_manager.disconnect(client)
+                    client = None
+
+            elif msg_type == "ping":
+                await websocket.send_text(json.dumps({"type": "pong"}))
+
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        print(f"[ws] error: {e}")
+    finally:
+        if client:
+            await ws_manager.disconnect(client)
+
 
 @app.on_event("startup")
 async def startup():
