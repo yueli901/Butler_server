@@ -278,8 +278,10 @@ def auth_register(req: AuthRegisterRequest, request: Request):
     """Step 1: Register. Sends verification code to email."""
     _check_rate_limit(request)
     result = user_register(req.email, req.password, req.name)
-    if not result:
+    if result is None:
         raise HTTPException(409, "Email already registered and verified")
+    if isinstance(result, str):
+        raise HTTPException(400, result)  # Password validation error
     return result
 
 

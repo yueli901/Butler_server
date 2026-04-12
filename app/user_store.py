@@ -195,11 +195,26 @@ def _init_workspace(user_id: str):
 
 # ── Registration (2-step: register → verify) ──
 
-def register(email: str, password: str, name: str = "") -> dict | None:
-    """Step 1: Register a new user (unverified). Sends verification code. Returns status dict or None if email taken."""
+def _validate_password(password: str) -> str | None:
+    """Returns error message if password is too weak, None if OK."""
+    if len(password) < 8:
+        return "Password must be at least 8 characters"
+    if password.isdigit():
+        return "Password cannot be all numbers"
+    if password.isalpha():
+        return "Password must contain at least one number or symbol"
+    return None
+
+
+def register(email: str, password: str, name: str = "") -> dict | str | None:
+    """Step 1: Register a new user. Returns status dict, error string, or None if email taken."""
     email = email.strip().lower()
     if not email or not password:
         return None
+
+    pw_error = _validate_password(password)
+    if pw_error:
+        return pw_error  # Return error string
 
     users = _load_users()
 
@@ -334,6 +349,9 @@ def reset_password(email: str, code: str, new_password: str) -> dict | None:
     email = email.strip().lower()
     if not new_password:
         return None
+    pw_error = _validate_password(new_password)
+    if pw_error:
+        return None  # Silently reject weak password on reset
 
     users = _load_users()
     user = users.get(email)
