@@ -650,7 +650,7 @@ def list_workspace_history(workspace_id: str, limit: int = 50,
     # In-memory (active/recent)
     with _lock:
         for e in _requests.values():
-            if e.get("user_id") == workspace_id:
+            if e.get("workspace_id") == workspace_id or e.get("user_id") == workspace_id:
                 entries.append({k: v for k, v in e.items() if k != "language"})
 
     # On-disk (completed, persisted)
@@ -682,6 +682,7 @@ def list_workspace_history(workspace_id: str, limit: int = 50,
                 if result_path.exists():
                     result = json.loads(result_path.read_text(encoding="utf-8"))
                     entry["status"] = "completed" if result.get("all_steps_done") else "failed"
+                    entry["applied"] = bool(result.get("applied", False))
                     entry["message"] = result.get("message", "")
                     entry["summary"] = result.get("plan", {}).get("intent", "")
                     entry["diff_text"] = format_diff_text(result.get("diff", []))
