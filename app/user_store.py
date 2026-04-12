@@ -33,7 +33,12 @@ TOKEN_EXPIRY_DAYS = 30
 
 def _load_users() -> dict:
     if USERS_FILE.exists():
-        return json.loads(USERS_FILE.read_text(encoding="utf-8"))
+        try:
+            text = USERS_FILE.read_text(encoding="utf-8").strip()
+            if text:
+                return json.loads(text)
+        except (json.JSONDecodeError, Exception):
+            print(f"[user_store] WARNING: corrupted users.json, returning empty")
     return {}
 
 

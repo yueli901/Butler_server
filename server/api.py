@@ -1032,6 +1032,9 @@ def api_restore_snapshot(workspace_id: str, req: RestoreRequest,
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket, token: str = Query("")):
     """WebSocket for real-time push notifications. Connect with ?token=xxx."""
+    # Must accept before we can close or send
+    await websocket.accept()
+
     # Validate token
     user = validate_token(token)
     if not user:
@@ -1040,8 +1043,6 @@ async def websocket_endpoint(websocket: WebSocket, token: str = Query("")):
 
     client = None
     try:
-        # Accept connection — client will send subscribe messages
-        await websocket.accept()
 
         while True:
             data = await websocket.receive_text()

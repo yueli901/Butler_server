@@ -35,7 +35,7 @@ class WebSocketManager:
         self._lock = asyncio.Lock()
 
     async def connect(self, websocket: WebSocket, workspace_id: str, user_id: str):
-        await websocket.accept()
+        # Note: websocket.accept() must be called by the endpoint before this
         client = ConnectedClient(websocket=websocket, user_id=user_id, workspace_id=workspace_id)
         async with self._lock:
             if workspace_id not in self._connections:
