@@ -262,7 +262,7 @@ def _run_agent_task(request_id: str, workspace_id: str, request_text: str, langu
 
 def _status_filter(entry: dict) -> dict:
     """Filter internal fields from request entry for API response."""
-    exclude = {"user_id", "request_text", "language"}
+    exclude = {"user_id", "workspace_id", "request_text", "language"}
     return {k: v for k, v in entry.items() if k not in exclude}
 
 
@@ -503,6 +503,7 @@ def submit_request(req: AgentRequest, background_tasks: BackgroundTasks,
     entry = {
         "request_id": request_id,
         "user_id": user["user_id"],
+        "workspace_id": workspace_id,
         "request_text": req.request_text,
         "language": req.language,
         "status": "queued",
@@ -565,6 +566,7 @@ async def submit_voice_request(
     entry = {
         "request_id": request_id,
         "user_id": user_id,
+        "workspace_id": workspace_id,
         "request_text": request_text,
         "language": language,
         "status": "queued",
@@ -598,8 +600,8 @@ def get_request_status(request_id: str, user: dict = Depends(get_current_user)):
     if not entry:
         raise HTTPException(404, "Request not found")
     # Check: user must be a member of the workspace this request belongs to
-    ws_id = entry.get("user_id", "")  # user_id field stores workspace_id
-    if ws_id and not check_permission(ws_id, user["user_id"], "view"):
+    ws_id = entry.get("workspace_id") or entry.get("user_id", "")
+    if ws_id and ws_id.startswith("ws_") and not check_permission(ws_id, user["user_id"], "view"):
         raise HTTPException(403, "Not a member of this workspace")
     return RequestStatus(**_status_filter(entry))
 
