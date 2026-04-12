@@ -30,17 +30,16 @@ class ConnectedClient:
 
 class WebSocketManager:
     def __init__(self):
-        # workspace_id → set of ConnectedClient
-        self._connections: Dict[str, Set[ConnectedClient]] = {}
+        # workspace_id → list of ConnectedClient
+        self._connections: Dict[str, list[ConnectedClient]] = {}
         self._lock = asyncio.Lock()
 
     async def connect(self, websocket: WebSocket, workspace_id: str, user_id: str):
-        # Note: websocket.accept() must be called by the endpoint before this
         client = ConnectedClient(websocket=websocket, user_id=user_id, workspace_id=workspace_id)
         async with self._lock:
             if workspace_id not in self._connections:
-                self._connections[workspace_id] = set()
-            self._connections[workspace_id].add(client)
+                self._connections[workspace_id] = []
+            self._connections[workspace_id].append(client)
         print(f"[ws] connected: user={user_id} workspace={workspace_id} ({self.count(workspace_id)} clients)")
         return client
 
@@ -48,7 +47,7 @@ class WebSocketManager:
         async with self._lock:
             ws_id = client.workspace_id
             if ws_id in self._connections:
-                self._connections[ws_id].discard(client)
+                self._connections[ws_id] = [c for c in self._connections[ws_id] if c is not client]
                 if not self._connections[ws_id]:
                     del self._connections[ws_id]
         print(f"[ws] disconnected: user={client.user_id} workspace={client.workspace_id}")
@@ -56,7 +55,7 @@ class WebSocketManager:
     async def broadcast(self, workspace_id: str, message: dict, exclude_user: str = None):
         """Send message to all clients connected to a workspace."""
         async with self._lock:
-            clients = list(self._connections.get(workspace_id, set()))
+            clients = list(self._connections.get(workspace_id, []))
 
         if not clients:
             return
@@ -77,7 +76,9 @@ class WebSocketManager:
             async with self._lock:
                 for client in disconnected:
                     if client.workspace_id in self._connections:
-                        self._connections[client.workspace_id].discard(client)
+                        self._connections[client.workspace_id] = [
+                            c for c in self._connections[client.workspace_id] if c is not client
+                        ]
 
     async def broadcast_data_changed(self, workspace_id: str, changed_by: str = None):
         """Notify all clients that workspace data (items/shopping) changed."""
@@ -109,7 +110,7 @@ class WebSocketManager:
         })
 
     def count(self, workspace_id: str) -> int:
-        return len(self._connections.get(workspace_id, set()))
+        return len(self._connections.get(workspace_id, []))
 
 
 # Singleton
