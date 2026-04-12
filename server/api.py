@@ -1079,9 +1079,11 @@ async def websocket_endpoint(websocket: WebSocket, token: str = Query("")):
                 await websocket.send_text(json.dumps({"type": "pong"}))
 
     except WebSocketDisconnect:
-        pass
+        print(f"[ws] client disconnected normally")
     except Exception as e:
+        import traceback
         print(f"[ws] error: {e}")
+        traceback.print_exc()
     finally:
         if client:
             await ws_manager.disconnect(client)
