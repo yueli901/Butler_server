@@ -1238,16 +1238,25 @@ async def startup():
     if SMTP_USER and SMTP_PASS:
         def _test_smtp():
             import smtplib
-            try:
-                s = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15)
-                s.ehlo()
-                s.starttls()
-                s.ehlo()
-                s.login(SMTP_USER, SMTP_PASS)
-                s.quit()
-                print(f"[startup] SMTP OK ({SMTP_USER} via {SMTP_HOST})")
-            except Exception as e:
-                print(f"[startup] SMTP FAILED: {e}")
+            import time
+            for attempt in range(3):
+                try:
+                    if attempt > 0:
+                        time.sleep(5)
+                    s = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15)
+                    s.ehlo()
+                    s.starttls()
+                    s.ehlo()
+                    s.login(SMTP_USER, SMTP_PASS)
+                    s.quit()
+                    print(f"[startup] SMTP OK ({SMTP_USER} via {SMTP_HOST})")
+                    return
+                except Exception as e:
+                    if attempt < 2:
+                        print(f"[startup] SMTP attempt {attempt + 1} failed: {e}, retrying...")
+                    else:
+                        print(f"[startup] SMTP FAILED after 3 attempts: {e}")
+                        print(f"[startup] Email sending may still work — this is just a connectivity test")
         threading.Thread(target=_test_smtp, daemon=True).start()
     else:
         print("[startup] SMTP not configured — verification codes will print to console")
