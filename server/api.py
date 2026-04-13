@@ -318,17 +318,22 @@ def _record_sync_history(workspace_id: str, user: dict, accepted: int,
     threading.Thread(target=_summarize, daemon=True).start()
 
 
+# Captured at startup — background threads use this to schedule WebSocket broadcasts
+_main_event_loop: asyncio.AbstractEventLoop | None = None
+
+
 def _ws_broadcast_sync(workspace_id: str, msg_type: str, **kwargs):
     """Broadcast WebSocket message from a sync (non-async) context."""
+    loop = _main_event_loop
+    if loop is None or loop.is_closed():
+        return
     try:
-        loop = asyncio.get_event_loop()
-        if loop.is_running():
-            asyncio.run_coroutine_threadsafe(
-                ws_manager.broadcast(workspace_id, {"type": msg_type, "workspace_id": workspace_id, **kwargs}),
-                loop
-            )
+        asyncio.run_coroutine_threadsafe(
+            ws_manager.broadcast(workspace_id, {"type": msg_type, "workspace_id": workspace_id, **kwargs}),
+            loop
+        )
     except RuntimeError:
-        pass  # No event loop — server shutting down or test mode
+        pass  # Event loop shutting down
 
 
 def _run_agent_task(request_id: str, workspace_id: str, request_text: str, language: str):
@@ -1281,7 +1286,10 @@ async def websocket_endpoint(websocket: WebSocket, token: str = Query("")):
 
 @app.on_event("startup")
 async def startup():
-    """Test SMTP + start daily scheduler."""
+    """Capture event loop, test SMTP, start daily scheduler."""
+    global _main_event_loop
+    _main_event_loop = asyncio.get_running_loop()
+
     # Test SMTP connection (in thread to avoid blocking async loop)
     from app.config import SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS
     if SMTP_USER and SMTP_PASS:
