@@ -349,9 +349,15 @@ def auto_tag_items(workspace_ref: str):
     near_expiry_threshold = timedelta(days=3)
     changed = False
 
+    def _safe_int(val: str) -> int:
+        try:
+            return int(float(val)) if val else 0
+        except (ValueError, TypeError):
+            return 0
+
     for row in rows:
-        qty = int(row.get("quantity", "0") or "0")
-        threshold = int(row.get("low_stock_threshold", "0") or "0")
+        qty = _safe_int(row.get("quantity", "0"))
+        threshold = _safe_int(row.get("low_stock_threshold", "0"))
 
         # Parse existing tags
         raw_tags = row.get("tags", "")
