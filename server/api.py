@@ -1310,6 +1310,15 @@ async def startup():
     else:
         print("[startup] SMTP not configured — verification codes will print to console")
 
+    # Ensure all workspaces have at least one snapshot on startup
+    def _ensure_snapshots():
+        try:
+            run_daily_maintenance()
+            print("[startup] initial snapshot check complete")
+        except Exception as e:
+            print(f"[startup] snapshot check failed: {e}")
+    threading.Thread(target=_ensure_snapshots, daemon=True).start()
+
     async def _daily_scheduler():
         while True:
             now = datetime.now()

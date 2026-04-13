@@ -126,6 +126,10 @@ def create_workspace(name: str, owner_user_id: str) -> dict:
     _save_workspaces(workspaces)
     _init_workspace_data(ws_id)
 
+    # Create initial snapshot so Restore Backup is available immediately
+    from .snapshot_manager import create_daily_snapshot
+    create_daily_snapshot(f"workspaces/{ws_id}")
+
     return {"workspace_id": ws_id, "name": ws["name"], "role": "owner"}
 
 
