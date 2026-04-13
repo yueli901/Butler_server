@@ -15,9 +15,12 @@ WHISPER_URL = "https://api.openai.com/v1/audio/transcriptions"
 HALLUCINATION_FRAGMENTS = [
     "请不吝点赞", "订阅", "转发", "打赏支持", "明镜与点点", "字幕",
     "subtitles by", "transcribed by", "amara.org", "ご視聴", "チャンネル登録",
-    "thank you for watching", "thanks for watching", "please subscribe",
-    "like and subscribe", "don't forget to subscribe",
+    "thank you for watching", "thanks for watching", "thank you so much for watching",
+    "thanks for listening", "thank you for listening",
+    "please subscribe", "like and subscribe", "don't forget to subscribe",
     "如果你喜欢这个视频", "视频字幕", "翻译字幕",
+    "please like", "please comment", "i'll see you", "see you next time",
+    "bye bye", "the end", "thanks for tuning in",
 ]
 
 

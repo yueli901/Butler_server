@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 import threading
 import traceback
 import uuid
@@ -168,6 +169,7 @@ class RequestStatus(BaseModel):
 class WorkspaceData(BaseModel):
     items: list[dict]
     shopping: list[dict] = []
+    description: str = ""  # Optional summary of what changed (for history)
 
 
 class RestoreRequest(BaseModel):
@@ -192,6 +194,86 @@ def _write_csv_from_dicts(path: Path, rows: list[dict]):
         w = csv.DictWriter(f, fieldnames=rows[0].keys())
         w.writeheader()
         w.writerows(rows)
+
+
+def _record_sync_history(workspace_id: str, user: dict, accepted: int,
+                         description: str, ws_dir: Path,
+                         before_items: list, before_shopping: list):
+    """Record a manual sync edit as a history entry with diffs for undo support."""
+    from app.diff_checker import diff_csv
+    import csv as csvmod
+    import tempfile
+
+    request_id = datetime.now().strftime("%Y%m%d_%H%M%S") + "_sync_" + uuid.uuid4().hex[:6]
+    req_dir = REQUESTS_DIR / request_id
+    req_dir.mkdir(parents=True, exist_ok=True)
+
+    summary = description.strip() if description.strip() else f"Manual edit ({accepted} changes)"
+
+    (req_dir / "request.json").write_text(json.dumps({
+        "id": request_id,
+        "user": workspace_id,
+        "request": summary,
+        "requested_by": user.get("user_id", ""),
+        "source": "manual_sync",
+        "created": datetime.now().isoformat(),
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Compute diffs: write before-state to temp files, diff against current
+    diffs = []
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmpdir_path = Path(tmpdir)
+        for csv_name, before_rows in [("items.csv", before_items), ("shopping.csv", before_shopping)]:
+            current_path = ws_dir / csv_name
+            if not current_path.exists() or not before_rows:
+                continue
+            before_path = tmpdir_path / csv_name
+            fieldnames = list(before_rows[0].keys())
+            with open(before_path, "w", newline="", encoding="utf-8") as f:
+                w = csvmod.DictWriter(f, fieldnames=fieldnames)
+                w.writeheader()
+                w.writerows(before_rows)
+            d = diff_csv(before_path, current_path)
+            if d.get("has_changes"):
+                diffs.append(d)
+
+    if not diffs:
+        # No actual changes detected — don't create history entry
+        shutil.rmtree(req_dir, ignore_errors=True)
+        return
+
+    (req_dir / "final_diff.json").write_text(
+        json.dumps(diffs, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    (req_dir / "result.json").write_text(json.dumps({
+        "all_steps_done": True,
+        "applied": True,
+        "plan": {"type": "manual_sync", "intent": summary},
+        "diff": diffs,
+        "message": summary,
+        "total_ms": 0,
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Store in in-memory tracker for immediate visibility
+    now = datetime.now().isoformat()
+    with _lock:
+        _requests[request_id] = {
+            "request_id": request_id,
+            "user_id": user.get("user_id", ""),
+            "workspace_id": workspace_id,
+            "request_text": summary,
+            "status": "completed",
+            "stage": None,
+            "applied": True,
+            "summary": summary,
+            "message": summary,
+            "diff_text": format_diff_text(diffs),
+            "plan": {"type": "manual_sync", "intent": summary},
+            "changed_files": [d["file"] for d in diffs if d.get("has_changes")],
+            "timing_ms": 0,
+            "created_at": now,
+            "completed_at": now,
+        }
 
 
 def _ws_broadcast_sync(workspace_id: str, msg_type: str, **kwargs):
@@ -234,7 +316,8 @@ def _run_agent_task(request_id: str, workspace_id: str, request_text: str, langu
 
         result = run_agent(request_text, user_id=workspace_id, language=language,
                            dry_run=False, on_stage=on_stage,
-                           requested_by_user_id=requested_by_user_id)
+                           requested_by_user_id=requested_by_user_id,
+                           request_id=request_id)
 
         with _lock:
             entry = _requests[request_id]
@@ -243,6 +326,7 @@ def _run_agent_task(request_id: str, workspace_id: str, request_text: str, langu
             if result is None:
                 entry["status"] = "completed"
                 entry["stage"] = None
+                entry["applied"] = False
                 entry["summary"] = "No action needed"
                 entry["message"] = "No action needed"
                 entry["diff_text"] = ""
@@ -253,6 +337,7 @@ def _run_agent_task(request_id: str, workspace_id: str, request_text: str, langu
                 all_done = result.get("all_steps_done", False)
                 entry["status"] = "completed" if all_done else "failed"
                 entry["stage"] = None
+                entry["applied"] = bool(result.get("applied", False))
                 entry["summary"] = result.get("plan", {}).get("intent", "")
                 entry["message"] = result.get("message", "")
                 entry["plan"] = result.get("plan")
@@ -689,7 +774,11 @@ def list_workspace_history(workspace_id: str, limit: int = 50,
                     entry["timing_ms"] = result.get("total_ms", 0)
                     entry["completed_at"] = entry["created_at"]  # Approximate
                 else:
-                    entry["status"] = "unknown"
+                    # No result.json — either still running (should be in-memory)
+                    # or was interrupted. Skip if no result available.
+                    entry["status"] = "failed"
+                    entry["message"] = "Interrupted or incomplete"
+                    entry["applied"] = False
 
                 entries.append(entry)
             except (json.JSONDecodeError, Exception):
@@ -846,6 +935,10 @@ def api_sync_workspace_data(workspace_id: str, data: WorkspaceData,
                     seen.add(k)
         return out
 
+    # Capture before-state for diff computation
+    _before_items = read_csv_rows(ws_dir / "items.csv") if (ws_dir / "items.csv").exists() else []
+    _before_shopping = read_csv_rows(ws_dir / "shopping.csv") if (ws_dir / "shopping.csv").exists() else []
+
     with WorkspaceLock(ws_dir):
         if data.items:
             server_path = ws_dir / "items.csv"
@@ -969,6 +1062,11 @@ def api_sync_workspace_data(workspace_id: str, data: WorkspaceData,
 
     from app.csv_metadata import write_metadata_files
     write_metadata_files(ws_dir)
+
+    # Record manual edit as history entry (if actual changes were made)
+    if accepted > 0:
+        _record_sync_history(workspace_id, user, accepted, data.description, ws_dir,
+                             _before_items, _before_shopping)
 
     # Broadcast data change to all connected clients (except the one who synced)
     _ws_broadcast_sync(workspace_id, "workspace_data_changed", changed_by=user.get("email", ""))

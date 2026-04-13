@@ -66,8 +66,9 @@ def _snapshot_csv(path: Path) -> list[dict] | None:
 
 # ── Request directory management ──
 
-def create_request_dir(user_id: str, request: str, requested_by_user_id: str | None = None) -> Path:
-    rid = datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6]
+def create_request_dir(user_id: str, request: str, requested_by_user_id: str | None = None,
+                       request_id: str | None = None) -> Path:
+    rid = request_id or (datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6])
     req_dir = REQUESTS_DIR / rid
     (req_dir / "runs").mkdir(parents=True, exist_ok=True)
     (req_dir / "workspace").mkdir(parents=True, exist_ok=True)
@@ -223,7 +224,8 @@ def _apply_pending_steps(plan: dict, new_pending: list):
 
 def run(request: str, user_id: str = DEFAULT_USER, language: str = DEFAULT_LANGUAGE,
         dry_run: bool = False, on_stage: callable = None,
-        requested_by_user_id: str | None = None):
+        requested_by_user_id: str | None = None,
+        request_id: str | None = None):
     """Run the agent workflow."""
     audit = AuditTrail()  # >>> AUDIT CODE <<<
 
@@ -243,7 +245,8 @@ def run(request: str, user_id: str = DEFAULT_USER, language: str = DEFAULT_LANGU
     ws_lock = WorkspaceLock(user_workspace)
     ws_lock.__enter__()  # Lock workspace for entire agent run
 
-    req_dir = create_request_dir(user_id, request, requested_by_user_id=requested_by_user_id)
+    req_dir = create_request_dir(user_id, request, requested_by_user_id=requested_by_user_id,
+                                    request_id=request_id)
     init_workspace(req_dir, user_workspace)
     working_ws = req_dir / "workspace"
 

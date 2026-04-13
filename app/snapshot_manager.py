@@ -165,26 +165,28 @@ def restore_snapshot(workspace_ref: str, snapshot_date: str) -> bool:
     return True
 
 
-# ── Undo a specific request ──
+# ── Undo a specific request (diff-based) ──
 
 def undo_request(request_id: str) -> bool:
-    """Undo a specific agent request by restoring from its pre_snapshot.
+    """Undo a specific request by applying reverse diffs.
 
-    Finds the request dir, reads user_id from request.json,
-    copies pre_snapshot CSVs back to user workspace. Nuclear overwrite.
+    Uses final_diff.json (row-level diffs) to surgically reverse the changes
+    made by this request. This allows undoing ANY request, not just the last one.
+
+    For each file in the diff:
+    - added rows → remove them (by name key)
+    - removed rows → re-add them
+    - modified rows → restore old values (only if current value still matches the "new" value)
+
+    Falls back to pre_snapshot nuclear restore if no diff is available (legacy requests).
     """
+    import csv as csvmod
     import json
 
-    # Find the request directory
     req_dir = _find_request_dir(request_id)
     if not req_dir:
         return False
 
-    pre_snapshot = req_dir / "pre_snapshot"
-    if not pre_snapshot.exists():
-        return False
-
-    # Read user_id from request.json
     request_json = req_dir / "request.json"
     if not request_json.exists():
         return False
@@ -198,15 +200,119 @@ def undo_request(request_id: str) -> bool:
     if not workspace_dir.exists():
         return False
 
-    # Nuclear overwrite
+    # Try diff-based undo first
+    diff_path = req_dir / "final_diff.json"
+    if diff_path.exists():
+        try:
+            diffs = json.loads(diff_path.read_text(encoding="utf-8"))
+            if not diffs:
+                return False  # No changes to undo
+
+            from .main import WorkspaceLock
+            with WorkspaceLock(workspace_dir):
+                _apply_reverse_diffs(workspace_dir, diffs)
+
+            from .csv_metadata import write_metadata_files
+            write_metadata_files(workspace_dir)
+            return True
+        except Exception as e:
+            print(f"[undo] diff-based undo failed for {request_id}: {e}")
+            # Fall through to snapshot fallback
+
+    # Fallback: nuclear snapshot restore (legacy requests)
+    pre_snapshot = req_dir / "pre_snapshot"
+    if not pre_snapshot.exists():
+        return False
+
     for csv_file in pre_snapshot.glob("*.csv"):
         shutil.copy2(csv_file, workspace_dir / csv_file.name)
 
-    # Regenerate metadata after undo
     from .csv_metadata import write_metadata_files
     write_metadata_files(workspace_dir)
-
     return True
+
+
+def _apply_reverse_diffs(workspace_dir: Path, diffs: list):
+    """Apply reverse diffs to workspace CSV files.
+
+    For each diff entry (per CSV file):
+    - Reverse 'added': remove rows that were added
+    - Reverse 'removed': re-add rows that were removed
+    - Reverse 'modified': restore old values for modified fields
+    """
+    import csv as csvmod
+
+    for diff in diffs:
+        filename = diff.get("file", "")
+        if not filename:
+            continue
+
+        csv_path = workspace_dir / filename
+        if not csv_path.exists():
+            # If file doesn't exist but we need to re-add removed rows, create it
+            if diff.get("removed"):
+                rows_to_add = [item["was"] for item in diff["removed"]]
+                if rows_to_add:
+                    fieldnames = list(rows_to_add[0].keys())
+                    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+                        w = csvmod.DictWriter(f, fieldnames=fieldnames)
+                        w.writeheader()
+                        w.writerows(rows_to_add)
+            continue
+
+        # Read current rows
+        with open(csv_path, encoding="utf-8") as f:
+            rows = list(csvmod.DictReader(f))
+
+        rows_by_name = {r.get("name", ""): r for r in rows if r.get("name")}
+
+        # 1. Reverse 'added' → remove these rows
+        for item in diff.get("added", []):
+            name = item.get("name", "")
+            if name in rows_by_name:
+                del rows_by_name[name]
+
+        # 2. Reverse 'removed' → re-add these rows
+        for item in diff.get("removed", []):
+            name = item.get("name", "")
+            old_row = item.get("was", {})
+            if name and old_row:
+                rows_by_name[name] = old_row
+
+        # 3. Reverse 'modified' → restore old field values
+        for item in diff.get("modified", []):
+            name = item.get("name", "")
+            changes = item.get("changes", {})
+            if name not in rows_by_name:
+                continue
+            row = rows_by_name[name]
+            for field, change in changes.items():
+                expected_new = change.get("now", "")
+                old_value = change.get("was", "")
+                # Only restore if current value matches what the agent set
+                # (i.e., no other request modified this field since)
+                current = row.get(field, "")
+                if current == expected_new:
+                    row[field] = old_value
+                # If current != expected, another change happened after — skip (preserve newer)
+
+        # Write back
+        final_rows = list(rows_by_name.values())
+        if final_rows:
+            fieldnames = list(final_rows[0].keys())
+            with open(csv_path, "w", newline="", encoding="utf-8") as f:
+                w = csvmod.DictWriter(f, fieldnames=fieldnames)
+                w.writeheader()
+                w.writerows(final_rows)
+        else:
+            # All rows removed — write empty CSV with headers
+            with open(csv_path, encoding="utf-8") as f:
+                reader = csvmod.reader(f)
+                headers = next(reader, [])
+            if headers:
+                with open(csv_path, "w", newline="", encoding="utf-8") as f:
+                    w = csvmod.writer(f)
+                    w.writerow(headers)
 
 
 def _find_request_dir(request_id: str) -> Path | None:
