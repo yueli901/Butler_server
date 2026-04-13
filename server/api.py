@@ -830,6 +830,40 @@ def list_workspace_history(workspace_id: str, limit: int = 50,
     return entries[:limit]
 
 
+@app.delete("/workspaces/{workspace_id}/history")
+def clear_workspace_history(workspace_id: str, user: dict = Depends(get_current_user)):
+    """Clear all history for a workspace. Owner only."""
+    role = get_user_role(workspace_id, user["user_id"])
+    if role != "owner":
+        raise HTTPException(403, "Only workspace owner can clear history")
+
+    removed = 0
+
+    # Clear in-memory entries for this workspace
+    with _lock:
+        to_remove = [rid for rid, e in _requests.items()
+                     if e.get("workspace_id") == workspace_id or e.get("user_id") == workspace_id]
+        for rid in to_remove:
+            del _requests[rid]
+            removed += 1
+
+    # Clear on-disk request directories for this workspace
+    if REQUESTS_DIR.exists():
+        for req_dir in REQUESTS_DIR.iterdir():
+            request_path = req_dir / "request.json"
+            if not request_path.exists():
+                continue
+            try:
+                meta = json.loads(request_path.read_text(encoding="utf-8"))
+                if meta.get("user") == workspace_id:
+                    shutil.rmtree(req_dir, ignore_errors=True)
+                    removed += 1
+            except (json.JSONDecodeError, Exception):
+                continue
+
+    return {"status": "ok", "removed": removed}
+
+
 # Keep legacy endpoint for backward compatibility
 @app.get("/requests")
 def list_requests(limit: int = 20, user: dict = Depends(get_current_user)):
