@@ -139,3 +139,17 @@ def summarize_sync_changes(diff_text: str) -> str:
     except Exception as e:
         print(f"[summarize_sync] LLM call failed: {e}")
         return ""
+
+
+def summarize_request_title(whisper_text: str, apple_text: str = "",
+                            language: str = DEFAULT_LANGUAGE) -> str:
+    """Generate a concise title for a voice request from transcriptions."""
+    prompt = _load_prompt("summarize_request").format(
+        whisper_text=whisper_text or "",
+        apple_text=apple_text or whisper_text or "",
+        language=language)
+    try:
+        return _call_llm([{"role": "user", "content": prompt}]).strip().strip('"')
+    except Exception as e:
+        print(f"[summarize_request] LLM call failed: {e}")
+        return ""

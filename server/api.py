@@ -691,6 +691,7 @@ async def submit_voice_request(
     audio: UploadFile = File(...),
     workspace_id: str = Form(""),
     language: str = Form("zh-Hans"),
+    apple_transcript: str = Form(""),
     background_tasks: BackgroundTasks = BackgroundTasks(),
     user: dict = Depends(get_current_user),
 ):
@@ -745,6 +746,20 @@ async def submit_voice_request(
 
     background_tasks.add_task(_run_agent_task, request_id, workspace_id,
                               request_text, language)
+
+    # Parallel: generate concise title from transcriptions (doesn't block response)
+    def _summarize_title():
+        try:
+            from app.agent_interface import summarize_request_title
+            title = summarize_request_title(request_text, apple_transcript or "", language)
+            if title:
+                with _lock:
+                    if request_id in _requests:
+                        _requests[request_id]["summary"] = title
+                print(f"[title] {request_id}: {title}")
+        except Exception as e:
+            print(f"[title] failed: {e}")
+    threading.Thread(target=_summarize_title, daemon=True).start()
 
     # Return status with transcribed text in summary so app can show it
     entry["summary"] = request_text
