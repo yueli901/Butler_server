@@ -199,7 +199,11 @@ def _write_csv_from_dicts(path: Path, rows: list[dict]):
 def _record_sync_history(workspace_id: str, user: dict, accepted: int,
                          description: str, ws_dir: Path,
                          before_items: list, before_shopping: list):
-    """Record a manual sync edit as a history entry with diffs for undo support."""
+    """Record a manual sync edit as a history entry with diffs for undo support.
+
+    Computes diffs synchronously, saves with a placeholder summary,
+    then spawns a background thread to generate an agent-written summary.
+    """
     from app.diff_checker import diff_csv
     import csv as csvmod
     import tempfile
@@ -207,17 +211,6 @@ def _record_sync_history(workspace_id: str, user: dict, accepted: int,
     request_id = datetime.now().strftime("%Y%m%d_%H%M%S") + "_sync_" + uuid.uuid4().hex[:6]
     req_dir = REQUESTS_DIR / request_id
     req_dir.mkdir(parents=True, exist_ok=True)
-
-    summary = description.strip() if description.strip() else f"Manual edit ({accepted} changes)"
-
-    (req_dir / "request.json").write_text(json.dumps({
-        "id": request_id,
-        "user": workspace_id,
-        "request": summary,
-        "requested_by": user.get("user_id", ""),
-        "source": "manual_sync",
-        "created": datetime.now().isoformat(),
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
 
     # Compute diffs: write before-state to temp files, diff against current
     diffs = []
@@ -242,38 +235,87 @@ def _record_sync_history(workspace_id: str, user: dict, accepted: int,
         shutil.rmtree(req_dir, ignore_errors=True)
         return
 
+    diff_text = format_diff_text(diffs)
+    placeholder = f"Manual edit ({accepted} changes)"
+    now = datetime.now().isoformat()
+
     (req_dir / "final_diff.json").write_text(
         json.dumps(diffs, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    (req_dir / "request.json").write_text(json.dumps({
+        "id": request_id,
+        "user": workspace_id,
+        "request": placeholder,
+        "requested_by": user.get("user_id", ""),
+        "source": "manual_sync",
+        "created": now,
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
 
     (req_dir / "result.json").write_text(json.dumps({
         "all_steps_done": True,
         "applied": True,
-        "plan": {"type": "manual_sync", "intent": summary},
+        "plan": {"type": "manual_sync", "intent": placeholder},
         "diff": diffs,
-        "message": summary,
+        "message": placeholder,
         "total_ms": 0,
     }, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # Store in in-memory tracker for immediate visibility
-    now = datetime.now().isoformat()
+    # Store in in-memory tracker for immediate visibility (placeholder summary)
     with _lock:
         _requests[request_id] = {
             "request_id": request_id,
             "user_id": user.get("user_id", ""),
             "workspace_id": workspace_id,
-            "request_text": summary,
+            "request_text": placeholder,
             "status": "completed",
             "stage": None,
             "applied": True,
-            "summary": summary,
-            "message": summary,
-            "diff_text": format_diff_text(diffs),
-            "plan": {"type": "manual_sync", "intent": summary},
+            "summary": placeholder,
+            "message": placeholder,
+            "diff_text": diff_text,
+            "plan": {"type": "manual_sync", "intent": placeholder},
             "changed_files": [d["file"] for d in diffs if d.get("has_changes")],
             "timing_ms": 0,
             "created_at": now,
             "completed_at": now,
         }
+
+    # Background: call LLM to generate a clean summary and update records
+    def _summarize():
+        try:
+            from app.agent_interface import summarize_sync_changes
+            summary = summarize_sync_changes(diff_text)
+            if not summary:
+                return
+
+            # Update in-memory entry
+            with _lock:
+                entry = _requests.get(request_id)
+                if entry:
+                    entry["summary"] = summary
+                    entry["message"] = summary
+                    entry["request_text"] = summary
+                    entry["plan"]["intent"] = summary
+
+            # Update on-disk files
+            req_json_path = req_dir / "request.json"
+            if req_json_path.exists():
+                meta = json.loads(req_json_path.read_text(encoding="utf-8"))
+                meta["request"] = summary
+                req_json_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            result_json_path = req_dir / "result.json"
+            if result_json_path.exists():
+                result = json.loads(result_json_path.read_text(encoding="utf-8"))
+                result["message"] = summary
+                result["plan"]["intent"] = summary
+                result_json_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            print(f"[sync-history] summarized {request_id}: {summary}")
+        except Exception as e:
+            print(f"[sync-history] summary failed for {request_id}: {e}")
+
+    threading.Thread(target=_summarize, daemon=True).start()
 
 
 def _ws_broadcast_sync(workspace_id: str, msg_type: str, **kwargs):
