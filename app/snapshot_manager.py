@@ -206,7 +206,7 @@ def undo_request(request_id: str) -> bool:
         try:
             diffs = json.loads(diff_path.read_text(encoding="utf-8"))
             if not diffs:
-                return False  # No changes to undo
+                return False
 
             from .main import WorkspaceLock
             with WorkspaceLock(workspace_dir):
@@ -214,10 +214,13 @@ def undo_request(request_id: str) -> bool:
 
             from .csv_metadata import write_metadata_files
             write_metadata_files(workspace_dir)
+
+            # Mark as undone
+            meta["undone"] = True
+            request_json.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
             return True
         except Exception as e:
             print(f"[undo] diff-based undo failed for {request_id}: {e}")
-            # Fall through to snapshot fallback
 
     # Fallback: nuclear snapshot restore (legacy requests)
     pre_snapshot = req_dir / "pre_snapshot"
@@ -229,7 +232,58 @@ def undo_request(request_id: str) -> bool:
 
     from .csv_metadata import write_metadata_files
     write_metadata_files(workspace_dir)
+
+    meta["undone"] = True
+    request_json.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     return True
+
+
+def redo_request(request_id: str) -> bool:
+    """Redo a previously undone request by re-applying the original diffs."""
+    import json
+
+    req_dir = _find_request_dir(request_id)
+    if not req_dir:
+        return False
+
+    request_json = req_dir / "request.json"
+    if not request_json.exists():
+        return False
+
+    meta = json.loads(request_json.read_text(encoding="utf-8"))
+    if not meta.get("undone"):
+        return False  # Not undone — nothing to redo
+
+    user_id = meta.get("user")
+    if not user_id:
+        return False
+
+    workspace_dir = _resolve_workspace_dir(user_id)
+    if not workspace_dir.exists():
+        return False
+
+    diff_path = req_dir / "final_diff.json"
+    if not diff_path.exists():
+        return False
+
+    try:
+        diffs = json.loads(diff_path.read_text(encoding="utf-8"))
+        if not diffs:
+            return False
+
+        from .main import WorkspaceLock
+        with WorkspaceLock(workspace_dir):
+            _apply_forward_diffs(workspace_dir, diffs)
+
+        from .csv_metadata import write_metadata_files
+        write_metadata_files(workspace_dir)
+
+        meta["undone"] = False
+        request_json.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        return True
+    except Exception as e:
+        print(f"[redo] failed for {request_id}: {e}")
+        return False
 
 
 def _apply_reverse_diffs(workspace_dir: Path, diffs: list):
@@ -313,6 +367,75 @@ def _apply_reverse_diffs(workspace_dir: Path, diffs: list):
                 with open(csv_path, "w", newline="", encoding="utf-8") as f:
                     w = csvmod.writer(f)
                     w.writerow(headers)
+
+
+def _apply_forward_diffs(workspace_dir: Path, diffs: list):
+    """Re-apply original diffs to workspace CSV files (redo).
+
+    Inverse of _apply_reverse_diffs:
+    - 'added' rows → add them back
+    - 'removed' rows → remove them again
+    - 'modified' rows → set fields to "now" values (if current matches "was")
+    """
+    import csv as csvmod
+
+    for diff in diffs:
+        filename = diff.get("file", "")
+        if not filename:
+            continue
+
+        csv_path = workspace_dir / filename
+        if not csv_path.exists():
+            # Create file with added rows
+            rows_to_add = [item.get("now", {}) for item in diff.get("added", [])]
+            if rows_to_add:
+                fieldnames = list(rows_to_add[0].keys())
+                with open(csv_path, "w", newline="", encoding="utf-8") as f:
+                    w = csvmod.DictWriter(f, fieldnames=fieldnames)
+                    w.writeheader()
+                    w.writerows(rows_to_add)
+            continue
+
+        with open(csv_path, encoding="utf-8") as f:
+            rows = list(csvmod.DictReader(f))
+
+        rows_by_name = {r.get("name", ""): r for r in rows if r.get("name")}
+
+        # 1. Re-add 'added' rows
+        for item in diff.get("added", []):
+            name = item.get("name", "")
+            new_row = item.get("now", {})
+            if name and new_row:
+                rows_by_name[name] = new_row
+
+        # 2. Re-remove 'removed' rows
+        for item in diff.get("removed", []):
+            name = item.get("name", "")
+            if name in rows_by_name:
+                del rows_by_name[name]
+
+        # 3. Re-apply 'modified' fields
+        for item in diff.get("modified", []):
+            name = item.get("name", "")
+            changes = item.get("changes", {})
+            if name not in rows_by_name:
+                continue
+            row = rows_by_name[name]
+            for field, change in changes.items():
+                expected_old = change.get("was", "")
+                new_value = change.get("now", "")
+                current = row.get(field, "")
+                if current == expected_old:
+                    row[field] = new_value
+
+        # Write back
+        final_rows = list(rows_by_name.values())
+        if final_rows:
+            fieldnames = list(final_rows[0].keys())
+            with open(csv_path, "w", newline="", encoding="utf-8") as f:
+                w = csvmod.DictWriter(f, fieldnames=fieldnames)
+                w.writeheader()
+                w.writerows(final_rows)
 
 
 def _find_request_dir(request_id: str) -> Path | None:

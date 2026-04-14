@@ -41,8 +41,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from app.config import REQUESTS_DIR, DEFAULT_LANGUAGE
 from app.main import run as run_agent
 from app.diff_checker import format_diff_text
-from app.snapshot_manager import (undo_request, list_snapshots, restore_snapshot,
-                                   run_daily_maintenance)
+from app.snapshot_manager import (undo_request, redo_request, list_snapshots,
+                                   restore_snapshot, run_daily_maintenance)
 from app.user_store import (register as user_register, login as user_login,
                              validate_token, delete_user, verify_email,
                              resend_verification, request_password_reset,
@@ -830,6 +830,7 @@ def list_workspace_history(workspace_id: str, limit: int = 50,
                     result = json.loads(result_path.read_text(encoding="utf-8"))
                     entry["status"] = "completed" if result.get("all_steps_done") else "failed"
                     entry["applied"] = bool(result.get("applied", False))
+                    entry["undone"] = bool(meta.get("undone", False))
                     entry["message"] = result.get("message", "")
                     entry["summary"] = result.get("plan", {}).get("intent", "")
                     entry["diff_text"] = format_diff_text(result.get("diff", []))
@@ -961,6 +962,31 @@ def undo_request_endpoint(request_id: str, user: dict = Depends(get_current_user
     if not ok:
         raise HTTPException(404, "Request not found or no pre-snapshot available")
     _ws_broadcast_sync(workspace_id, "workspace_data_changed", changed_by="undo")
+    return {"status": "ok", "request_id": request_id}
+
+
+@app.post("/request/{request_id}/redo")
+def redo_request_endpoint(request_id: str, user: dict = Depends(get_current_user)):
+    """Redo a previously undone request."""
+    req_dir = REQUESTS_DIR / request_id
+    req_json = req_dir / "request.json"
+    if not req_json.exists():
+        raise HTTPException(404, "Request not found")
+    try:
+        req_meta = json.loads(req_json.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        raise HTTPException(500, "Corrupted request metadata")
+
+    workspace_id = str(req_meta.get("user", "")).strip()
+    if not workspace_id:
+        raise HTTPException(500, "Missing workspace in request metadata")
+    if not check_permission(workspace_id, user["user_id"], "edit"):
+        raise HTTPException(403, "No edit permission for this workspace")
+
+    ok = redo_request(request_id)
+    if not ok:
+        raise HTTPException(404, "Request not found, not undone, or no diff available")
+    _ws_broadcast_sync(workspace_id, "workspace_data_changed", changed_by="redo")
     return {"status": "ok", "request_id": request_id}
 
 
