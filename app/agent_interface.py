@@ -131,9 +131,10 @@ def compose_message(request: str, diff_text: str, log_text: str,
     return _call_llm([{"role": "user", "content": prompt}]).strip()
 
 
-def summarize_sync_changes(diff_text: str) -> str:
+def summarize_sync_changes(diff_text: str, language: str = DEFAULT_LANGUAGE) -> str:
     """Summarize manual sync changes into a short human-readable sentence."""
-    prompt = _load_prompt("summarize_sync").format(diff=diff_text or "(no changes)")
+    prompt = _load_prompt("summarize_sync").format(
+        diff=diff_text or "(no changes)", language=language)
     try:
         return _call_llm([{"role": "user", "content": prompt}]).strip()
     except Exception as e:

@@ -6,11 +6,11 @@ CHANGES (diff):
 {diff}
 
 Rules:
-- State what changed concisely (e.g. "Added 5 Apples and 3 Bananas", "Removed Milk from inventory", "Updated Eggs quantity to 12").
+
+- Your output will be used as the title of a change history in the logs, so state what changed EXTREMELY concisely (e.g. "Added 5 Apples and 3 Bananas", "Removed Milk from inventory", "Updated Eggs quantity to 12"). Focus on the changes per se. This will be displayed to the user for history action review, keep it to ONE sentence. The user knows what they said, so do not output everything in to this.  
+- No technical details, no field names, no csv names. Do not leak any agent-related workflow.
 - If multiple items changed, list the most important ones (up to 3) and say "+ N more" if needed.
 - "quantity → 0" means the item was removed/cleared.
 - "shopping_qty → 0" means the item was removed from the shopping list.
-- Keep it to ONE sentence, under 80 characters if possible.
-- No technical details, no field names, no version numbers.
 
 Return ONLY the summary text. No JSON, no formatting.

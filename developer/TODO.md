@@ -110,12 +110,6 @@ Pre-built kits shared between users: "Newborn essentials", "Camping checklist", 
 
 ### 👥 Collaboration (very high ROI for adoption)
 
-#### Future: Sub-accounts (workspaces)
-Each user creates sub-accounts ("Kitchen", "Bathroom", "Office"). Switching shows that workspace's inventory, shopping, history, settings. Each has its own data directory on server.
-
-#### Future: Sharing via QR code
-Owner generates QR code for a workspace. Others scan to join as editors. "+" button in top bar → dropdown "Add account" → opens camera. Requires: QR generation, camera scanner, role-based permissions (owner/editor).
-
 #### Future: Shared shopping list (real-time)
 Multiple household members see same list. Real-time updates via WebSocket. "milk bought" notifications.
 

@@ -284,7 +284,7 @@ def _record_sync_history(workspace_id: str, user: dict, accepted: int,
     def _summarize():
         try:
             from app.agent_interface import summarize_sync_changes
-            summary = summarize_sync_changes(diff_text)
+            summary = summarize_sync_changes(diff_text, language="English")
             if not summary:
                 return
 
