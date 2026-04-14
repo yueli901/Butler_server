@@ -20,13 +20,15 @@ def rows_to_keyed(rows: List[Dict[str, str]], key: str = "name") -> Dict[str, Di
     return {r[key]: r for r in rows if key in r}
 
 
-def diff_csv(before_path: Path, after_path: Path, key: str = "name") -> Dict:
+def diff_csv(before_path: Path, after_path: Path, key: str = "name",
+             ignore_fields: set | None = None) -> Dict:
     """Compare two CSV files and return structured diff."""
     before_rows = read_csv_rows(before_path)
     after_rows = read_csv_rows(after_path)
 
     before = rows_to_keyed(before_rows, key)
     after = rows_to_keyed(after_rows, key)
+    skip = ignore_fields or set()
 
     added = []
     removed = []
@@ -47,6 +49,8 @@ def diff_csv(before_path: Path, after_path: Path, key: str = "name") -> Dict:
         if k in after and before[k] != after[k]:
             changes = {}
             for field in before[k]:
+                if field in skip:
+                    continue
                 old_val = before[k].get(field, "")
                 new_val = after[k].get(field, "")
                 if old_val != new_val:

@@ -226,7 +226,7 @@ def _record_sync_history(workspace_id: str, user: dict, accepted: int,
                 w = csvmod.DictWriter(f, fieldnames=fieldnames)
                 w.writeheader()
                 w.writerows(before_rows)
-            d = diff_csv(before_path, current_path)
+            d = diff_csv(before_path, current_path, ignore_fields={"_version", "updated_at"})
             if d.get("has_changes"):
                 diffs.append(d)
 
@@ -1084,11 +1084,15 @@ def api_sync_workspace_data(workspace_id: str, data: WorkspaceData,
                     server_ver = _parse_version(server_row.get("_version", "0"))
 
                     if client_ver >= server_ver:
-                        # Client is up-to-date or newer — accept change
-                        incoming_row["_version"] = str(server_ver + 1)
-                        incoming_row["updated_at"] = now
-                        merged[name] = incoming_row
-                        accepted += 1
+                        # Only accept if actual data fields changed (ignore _version, updated_at)
+                        data_fields = {k: v for k, v in incoming_row.items() if k not in ("_version", "updated_at")}
+                        server_fields = {k: v for k, v in server_row.items() if k not in ("_version", "updated_at")}
+                        if data_fields != server_fields:
+                            incoming_row["_version"] = str(server_ver + 1)
+                            incoming_row["updated_at"] = now
+                            merged[name] = incoming_row
+                            accepted += 1
+                        # else: no real change — keep server row as-is
                     else:
                         # CONFLICT: server has newer version
                         # Server wins, but log the client's rejected change
@@ -1138,10 +1142,13 @@ def api_sync_workspace_data(workspace_id: str, data: WorkspaceData,
                     server_ver = _parse_version(server_row.get("_version", "0"))
 
                     if client_ver >= server_ver:
-                        incoming_row["_version"] = str(server_ver + 1)
-                        incoming_row["updated_at"] = now
-                        merged[name] = incoming_row
-                        accepted += 1
+                        data_fields = {k: v for k, v in incoming_row.items() if k not in ("_version", "updated_at")}
+                        server_fields = {k: v for k, v in server_row.items() if k not in ("_version", "updated_at")}
+                        if data_fields != server_fields:
+                            incoming_row["_version"] = str(server_ver + 1)
+                            incoming_row["updated_at"] = now
+                            merged[name] = incoming_row
+                            accepted += 1
                     else:
                         conflicts.append({
                             "table": "shopping",
