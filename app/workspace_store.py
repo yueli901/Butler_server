@@ -117,6 +117,12 @@ def create_workspace(name: str, owner_user_id: str) -> dict:
         "members": [
             {"user_id": owner_user_id, "role": "owner", "joined_at": created_at},
         ],
+        "settings": {
+            "language": "en",
+            "reminder_enabled": True,
+            "reminder_hour": 9,
+            "reminder_minute": 30,
+        },
         "invites": [],
         "created_by": owner_user_id,
         "created_at": created_at,
@@ -140,11 +146,14 @@ def list_user_workspaces(user_id: str) -> list[dict]:
     for ws in workspaces.values():
         for member in ws.get("members", []):
             if member["user_id"] == user_id:
+                defaults = {"language": "en", "reminder_enabled": True, "reminder_hour": 9, "reminder_minute": 30}
+                settings = {**defaults, **ws.get("settings", {})}
                 result.append({
                     "workspace_id": ws["workspace_id"],
                     "name": ws["name"],
                     "role": member["role"],
                     "member_count": len(ws["members"]),
+                    "settings": settings,
                 })
                 break
     return result
@@ -159,6 +168,36 @@ def get_workspace(workspace_id: str) -> dict | None:
 def get_workspace_dir(workspace_id: str) -> Path:
     """Get the data directory for a workspace."""
     return _workspace_dir(workspace_id)
+
+
+def get_workspace_settings(workspace_id: str) -> dict:
+    """Get workspace settings. Returns defaults if not set."""
+    workspaces = _load_workspaces()
+    ws = workspaces.get(workspace_id)
+    if not ws:
+        return {}
+    defaults = {"language": "en", "reminder_enabled": True, "reminder_hour": 9, "reminder_minute": 30}
+    settings = ws.get("settings", {})
+    return {**defaults, **settings}
+
+
+def update_workspace_settings(workspace_id: str, settings: dict, user_id: str) -> bool:
+    """Update workspace settings. Only owner can change."""
+    workspaces = _load_workspaces()
+    ws = workspaces.get(workspace_id)
+    if not ws:
+        return False
+    if not _is_owner(ws, user_id):
+        return False
+
+    current = ws.get("settings", {})
+    allowed_keys = {"language", "reminder_enabled", "reminder_hour", "reminder_minute"}
+    for k, v in settings.items():
+        if k in allowed_keys:
+            current[k] = v
+    ws["settings"] = current
+    _save_workspaces(workspaces)
+    return True
 
 
 def rename_workspace(workspace_id: str, new_name: str, user_id: str) -> bool:

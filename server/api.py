@@ -54,6 +54,7 @@ from app.workspace_store import (
     delete_workspace, leave_workspace, remove_member, get_workspace_dir,
     check_permission, create_invite, accept_invite, get_members,
     get_user_role, get_member_joined_at,
+    get_workspace_settings, update_workspace_settings,
 )
 
 app = FastAPI(title="Butler Agent API", version="0.2.0")
@@ -556,6 +557,24 @@ def api_rename_workspace(workspace_id: str, req: RenameWorkspaceRequest,
     """Rename a workspace (owner only)."""
     if not rename_workspace(workspace_id, req.name, user["user_id"]):
         raise HTTPException(403, "Not allowed or workspace not found")
+    return {"status": "ok"}
+
+
+@app.get("/workspaces/{workspace_id}/settings")
+def api_get_workspace_settings(workspace_id: str, user: dict = Depends(get_current_user)):
+    """Get workspace settings."""
+    if not check_permission(workspace_id, user["user_id"], "view"):
+        raise HTTPException(403, "Not a member")
+    return get_workspace_settings(workspace_id)
+
+
+@app.put("/workspaces/{workspace_id}/settings")
+def api_update_workspace_settings(workspace_id: str, settings: dict,
+                                  user: dict = Depends(get_current_user)):
+    """Update workspace settings (owner only)."""
+    if not update_workspace_settings(workspace_id, settings, user["user_id"]):
+        raise HTTPException(403, "Not allowed or workspace not found")
+    _ws_broadcast_sync(workspace_id, "workspace_settings_changed")
     return {"status": "ok"}
 
 
