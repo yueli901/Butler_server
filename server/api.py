@@ -374,7 +374,9 @@ def _run_agent_task(request_id: str, workspace_id: str, request_text: str, langu
                 entry["status"] = "completed"
                 entry["stage"] = None
                 entry["applied"] = False
-                entry["summary"] = "No action needed"
+                # Only set summary if not already set by title summarizer
+                if not entry.get("summary"):
+                    entry["summary"] = "No action needed"
                 entry["message"] = "No action needed"
                 entry["diff_text"] = ""
                 entry["plan"] = None
@@ -385,7 +387,9 @@ def _run_agent_task(request_id: str, workspace_id: str, request_text: str, langu
                 entry["status"] = "completed" if all_done else "failed"
                 entry["stage"] = None
                 entry["applied"] = bool(result.get("applied", False))
-                entry["summary"] = result.get("plan", {}).get("intent", "")
+                # Only set summary if not already set by title summarizer
+                if not entry.get("summary"):
+                    entry["summary"] = result.get("plan", {}).get("intent", "")
                 entry["message"] = result.get("message", "")
                 entry["plan"] = result.get("plan")
                 entry["changed_files"] = []
