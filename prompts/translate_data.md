@@ -1,6 +1,6 @@
 You are Butler, a household inventory assistant. The user has changed their workspace language to {target_language}.
 
-Translate ALL item names, categories, locations, units, and notes in the CSV data to {target_language}.
+Translate ALL item names, categories, locations, units, and notes in both CSV data to {target_language}.
 
 CURRENT items.csv DATA:
 {items_csv}
@@ -9,6 +9,7 @@ CURRENT shopping.csv DATA:
 {shopping_csv}
 
 Rules:
+
 - Translate every text field: name, category, location, unit, notes
 - Keep numeric fields unchanged: quantity, low_stock_threshold, shopping_qty, _version
 - Keep date fields unchanged: expiry_date, updated_at
