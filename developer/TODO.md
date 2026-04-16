@@ -21,11 +21,17 @@ Allow Front End to switch between languages
 #### P0: Fix shopping "bought" workflow
 "Mark done" then "Add checked to inventory" is confusing two-step. Simplify: one-tap "bought" → adds to inventory + removes from shopping. Localize the agent request text.
 
-#### P1: Photo → auto-detect items
-Camera captures grocery bags, fridge contents, receipts, packages → vision API identifies items → auto-populates inventory. This is the biggest friction-killer. Start with receipt parsing (structured text), expand to object detection.
+#### P0: Camera → receipt → bulk-add items
+Photograph a grocery receipt → vision API extracts items + quantities + prices → bulk-add to inventory. Flow: camera button on inventory page → take photo or select from gallery → send to OpenAI vision API → parse structured item list → preview items with edit/confirm → bulk-add to inventory CSV via agent request.
 
-#### P1: Receipt parsing → auto-add
-Photograph a grocery receipt → OCR extracts items + quantities + prices → bulk-add to inventory. Use OpenAI vision or dedicated receipt OCR.
+**Acronym dictionary** — receipts use abbreviations ("ORG BAN" = "Organic Bananas", "WHL MLK" = "Whole Milk"). Two tiers:
+1. **Private dictionary** — user builds their own mappings by correcting agent's guesses. Stored per-workspace in `data/workspaces/{id}/acronyms.json`. Fed to the receipt parsing prompt as context.
+2. **Public dictionary** — aggregated from all users' private dictionaries (anonymized). Generated periodically as a server-side batch job. Used as fallback when user's private dictionary doesn't have a match. Stored at `data/public_acronyms.json`.
+
+When parsing a receipt, the prompt receives: receipt image + user's private acronym dict + public dict → outputs structured items list.
+
+#### P1: Photo → auto-detect items (non-receipt)
+Camera captures grocery bags, fridge contents, packages → vision API identifies items → auto-populates inventory. Expansion path after receipt parsing is solid.
 
 #### P1: Voice — retry on failure
 Show clear error + "Try Again" button when transcription fails. Currently: error text appears, user must dismiss and start over.
