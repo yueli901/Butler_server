@@ -154,3 +154,30 @@ def summarize_request_title(whisper_text: str, apple_text: str = "",
     except Exception as e:
         print(f"[summarize_request] LLM call failed: {e}")
         return ""
+
+
+def translate_workspace_csvs(items_csv: str, shopping_csv: str,
+                             target_language: str) -> tuple[str, str] | None:
+    """Translate both CSV files to target language via LLM.
+
+    Returns (new_items_csv, new_shopping_csv) or None on failure.
+    """
+    prompt = _load_prompt("translate_data").format(
+        target_language=target_language,
+        items_csv=items_csv,
+        shopping_csv=shopping_csv)
+    try:
+        response = _call_llm([{"role": "user", "content": prompt}])
+    except Exception as e:
+        print(f"[translate] LLM call failed: {e}")
+        return None
+
+    # Parse two ```csv blocks from the response
+    blocks = re.findall(r"```(?:csv)?\s*\n(.*?)```", response, re.DOTALL)
+    if len(blocks) < 1:
+        print(f"[translate] no CSV blocks found in response")
+        return None
+
+    new_items = blocks[0].strip()
+    new_shopping = blocks[1].strip() if len(blocks) >= 2 else shopping_csv
+    return new_items, new_shopping

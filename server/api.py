@@ -612,6 +612,171 @@ def api_update_workspace_settings(workspace_id: str, settings: dict,
     return {"status": "ok"}
 
 
+class TranslateRequest(BaseModel):
+    target_language: str
+
+
+@app.post("/workspaces/{workspace_id}/translate")
+def api_translate_workspace(workspace_id: str, req: TranslateRequest,
+                            background_tasks: BackgroundTasks,
+                            user: dict = Depends(get_current_user)):
+    """Translate all inventory + shopping data to target language.
+
+    Runs as a background task so the endpoint returns immediately.
+    Creates a history entry with diff so translation is undoable.
+    """
+    _validate_id(workspace_id, "workspace_id")
+    if not check_permission(workspace_id, user["user_id"], "edit"):
+        raise HTTPException(403, "No edit permission")
+
+    target_language = (req.target_language or "").strip()
+    if not target_language:
+        raise HTTPException(400, "target_language required")
+
+    # Create an immediate request entry so UI shows "running"
+    request_id = datetime.now().strftime("%Y%m%d_%H%M%S") + "_translate_" + uuid.uuid4().hex[:6]
+    now = datetime.now().isoformat()
+    placeholder = f"Translating to {target_language}..."
+
+    with _lock:
+        _requests[request_id] = {
+            "request_id": request_id,
+            "user_id": user["user_id"],
+            "workspace_id": workspace_id,
+            "request_text": placeholder,
+            "status": "running",
+            "stage": "translating",
+            "applied": False,
+            "summary": placeholder,
+            "message": "",
+            "created_at": now,
+            "completed_at": None,
+        }
+
+    _ws_broadcast_sync(workspace_id, "request_status_changed",
+                       request_id=request_id, status="running", stage="translating")
+
+    background_tasks.add_task(_run_translate_task, request_id, workspace_id, target_language, user["user_id"])
+    return {"status": "queued", "request_id": request_id}
+
+
+def _run_translate_task(request_id: str, workspace_id: str, target_language: str, user_id: str):
+    """Background task: translate CSVs via LLM, apply, create history entry."""
+    from app.main import WorkspaceLock
+    from app.diff_checker import read_csv_rows, diff_csv
+    from app.agent_interface import translate_workspace_csvs
+    from app.snapshot_manager import _resolve_workspace_dir
+    import csv as csvmod
+    import tempfile
+
+    try:
+        ws_dir = get_workspace_dir(workspace_id)
+        items_path = ws_dir / "items.csv"
+        shopping_path = ws_dir / "shopping.csv"
+
+        # Read current state
+        items_csv = items_path.read_text(encoding="utf-8") if items_path.exists() else ""
+        shopping_csv = shopping_path.read_text(encoding="utf-8") if shopping_path.exists() else ""
+
+        # Call LLM
+        result = translate_workspace_csvs(items_csv, shopping_csv, target_language)
+        if not result:
+            raise RuntimeError("Translation failed")
+        new_items, new_shopping = result
+
+        # Create request directory for history
+        req_dir = REQUESTS_DIR / request_id
+        req_dir.mkdir(parents=True, exist_ok=True)
+        (req_dir / "request.json").write_text(json.dumps({
+            "id": request_id,
+            "user": workspace_id,
+            "request": f"Translate to {target_language}",
+            "requested_by": user_id,
+            "source": "translate",
+            "created": datetime.now().isoformat(),
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        # Apply under workspace lock, then compute diff
+        with WorkspaceLock(ws_dir):
+            # Snapshot before-state to temp for diffing
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmpdir_path = Path(tmpdir)
+                (tmpdir_path / "items.csv").write_text(items_csv, encoding="utf-8")
+                (tmpdir_path / "shopping.csv").write_text(shopping_csv, encoding="utf-8")
+
+                # Write translated CSVs
+                if new_items.strip():
+                    items_path.write_text(new_items + ("\n" if not new_items.endswith("\n") else ""),
+                                          encoding="utf-8")
+                if new_shopping.strip():
+                    shopping_path.write_text(new_shopping + ("\n" if not new_shopping.endswith("\n") else ""),
+                                             encoding="utf-8")
+
+                # Compute diff for undo support
+                diffs = []
+                for csv_name in ("items.csv", "shopping.csv"):
+                    before_path = tmpdir_path / csv_name
+                    after_path = ws_dir / csv_name
+                    if before_path.exists() and after_path.exists():
+                        d = diff_csv(before_path, after_path,
+                                     ignore_fields={"_version", "updated_at"})
+                        if d.get("has_changes"):
+                            diffs.append(d)
+
+            from app.csv_metadata import write_metadata_files
+            write_metadata_files(ws_dir)
+
+        # Save diff for undo
+        (req_dir / "final_diff.json").write_text(
+            json.dumps(diffs, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        summary = f"Translated to {target_language}"
+        (req_dir / "result.json").write_text(json.dumps({
+            "all_steps_done": True,
+            "applied": bool(diffs),
+            "plan": {"type": "translate", "intent": summary},
+            "diff": diffs,
+            "message": summary,
+            "total_ms": 0,
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        # Update in-memory
+        with _lock:
+            entry = _requests.get(request_id, {})
+            entry.update({
+                "status": "completed",
+                "stage": None,
+                "applied": bool(diffs),
+                "summary": summary,
+                "message": summary,
+                "diff_text": format_diff_text(diffs),
+                "completed_at": datetime.now().isoformat(),
+            })
+            _requests[request_id] = entry
+
+        _ws_broadcast_sync(workspace_id, "request_status_changed",
+                           request_id=request_id, status="completed",
+                           summary=summary, message=summary)
+        _ws_broadcast_sync(workspace_id, "workspace_data_changed")
+        print(f"[translate] {request_id} completed: {summary}")
+
+    except Exception as e:
+        print(f"[translate] {request_id} failed: {e}")
+        with _lock:
+            entry = _requests.get(request_id, {})
+            entry.update({
+                "status": "failed",
+                "stage": None,
+                "summary": "Translation failed",
+                "message": "Translation failed. Please try again.",
+                "completed_at": datetime.now().isoformat(),
+            })
+            _requests[request_id] = entry
+        _ws_broadcast_sync(workspace_id, "request_status_changed",
+                           request_id=request_id, status="failed",
+                           message="Translation failed")
+
+
 @app.delete("/workspaces/{workspace_id}")
 def api_delete_workspace(workspace_id: str, user: dict = Depends(get_current_user)):
     """Delete a workspace and all data (owner only)."""
