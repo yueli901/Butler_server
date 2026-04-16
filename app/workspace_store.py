@@ -328,7 +328,7 @@ def create_invite(workspace_id: str, user_id: str, method: str = "qr") -> dict |
     if method == "qr":
         invite["expires_at"] = (datetime.now() + timedelta(seconds=QR_INVITE_EXPIRY_SECONDS)).isoformat()
     else:
-        invite["expires_at"] = None  # No expiry for email invites
+        invite["expires_at"] = (datetime.now() + timedelta(hours=24)).isoformat()
 
     # Clean up expired invites while we're here
     ws["invites"] = [

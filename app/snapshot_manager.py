@@ -320,11 +320,24 @@ def _apply_reverse_diffs(workspace_dir: Path, diffs: list):
 
         rows_by_name = {r.get("name", ""): r for r in rows if r.get("name")}
 
-        # 1. Reverse 'added' → remove these rows
+        # 1. Reverse 'added' → remove if unmodified, soft-delete if modified since
         for item in diff.get("added", []):
             name = item.get("name", "")
-            if name in rows_by_name:
+            if name not in rows_by_name:
+                continue
+            original_row = item.get("now", {})
+            current_row = rows_by_name[name]
+            # Check if the row was modified after it was added
+            data_fields = {k: v for k, v in current_row.items() if k not in ("_version", "updated_at")}
+            orig_fields = {k: v for k, v in original_row.items() if k not in ("_version", "updated_at")}
+            if data_fields == orig_fields:
+                # Unmodified — safe to hard-delete
                 del rows_by_name[name]
+            else:
+                # Modified since — soft-delete (set qty=0) to preserve other changes
+                current_row["quantity"] = "0"
+                if "shopping_qty" in current_row:
+                    current_row["shopping_qty"] = "0"
 
         # 2. Reverse 'removed' → re-add these rows
         for item in diff.get("removed", []):

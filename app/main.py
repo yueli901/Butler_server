@@ -113,8 +113,7 @@ def load_workspace(user_id: str) -> Path:
     ws = DATA_DIR / user_id
     if ws.exists():
         return ws
-    print(f"ERROR: workspace not found: {user_id}")
-    sys.exit(1)
+    raise FileNotFoundError(f"Workspace not found: {user_id}")
 
 
 # ── Workspace locking ──
@@ -228,12 +227,6 @@ def run(request: str, user_id: str = DEFAULT_USER, language: str = DEFAULT_LANGU
         request_id: str | None = None):
     """Run the agent workflow."""
     audit = AuditTrail()  # >>> AUDIT CODE <<<
-
-    def _set_stage(stage: str):
-        if on_stage:
-            on_stage(stage)
-        print(f"  [stage] {stage}")
-
     sw = StopWatch()
 
     print(f"\n{'='*60}")
@@ -243,7 +236,23 @@ def run(request: str, user_id: str = DEFAULT_USER, language: str = DEFAULT_LANGU
 
     user_workspace = load_workspace(user_id)
     ws_lock = WorkspaceLock(user_workspace)
-    ws_lock.__enter__()  # Lock workspace for entire agent run
+    ws_lock.__enter__()
+    try:
+        return _run_locked(request, user_id, language, dry_run, on_stage,
+                           requested_by_user_id, request_id, user_workspace,
+                           ws_lock, audit, sw)
+    finally:
+        ws_lock.__exit__(None, None, None)
+
+
+def _run_locked(request, user_id, language, dry_run, on_stage,
+                requested_by_user_id, request_id, user_workspace,
+                ws_lock, audit, sw):
+    """Inner agent run — always runs under workspace lock."""
+    def _set_stage(stage: str):
+        if on_stage:
+            on_stage(stage)
+        print(f"  [stage] {stage}")
 
     req_dir = create_request_dir(user_id, request, requested_by_user_id=requested_by_user_id,
                                     request_id=request_id)
@@ -289,7 +298,6 @@ def run(request: str, user_id: str = DEFAULT_USER, language: str = DEFAULT_LANGU
 
         sw.lap("done")
         sw.print_summary()
-        ws_lock.__exit__(None, None, None)  # Release workspace lock
         return {
             "request": request, "user": user_id,
             "all_steps_done": True, "approved": True,
@@ -521,7 +529,6 @@ def run(request: str, user_id: str = DEFAULT_USER, language: str = DEFAULT_LANGU
     audit.save(req_dir / "audit.json")
 
     sw.print_summary()
-    ws_lock.__exit__(None, None, None)  # Release workspace lock
     return final_result
 
 

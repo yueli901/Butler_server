@@ -67,7 +67,7 @@ def _generate_token() -> str:
 
 
 def _generate_code() -> str:
-    return str(random.randint(100000, 999999))
+    return str(secrets.randbelow(900000) + 100000)
 
 
 def _set_token(user: dict) -> str:
@@ -266,6 +266,11 @@ def verify_email(email: str, code: str) -> dict | None:
     if user.get("verified", False):
         return None  # Already verified
 
+    # Check lockout first
+    locked_until = user.get("verify_locked_until")
+    if locked_until and datetime.now() < datetime.fromisoformat(locked_until):
+        return None  # Still locked out
+
     # Check code
     stored_code = user.get("verification_code")
     expires = user.get("verification_expires")
@@ -276,13 +281,24 @@ def verify_email(email: str, code: str) -> dict | None:
         return None  # Code expired
 
     if code.strip() != stored_code:
-        return None  # Wrong code
+        # Escalating lockout: 10min after 3 failures, 30min after 6, 60min after 9...
+        attempts = user.get("verify_attempts", 0) + 1
+        user["verify_attempts"] = attempts
+        if attempts >= 3:
+            lockout_minutes = 10 * (attempts // 3)
+            user["verify_locked_until"] = (datetime.now() + timedelta(minutes=lockout_minutes)).isoformat()
+            user["verification_code"] = None
+            user["verification_expires"] = None
+        _save_users(users)
+        return None
 
     # Activate account
     user["verified"] = True
     token = _set_token(user)
     user.pop("verification_code", None)
     user.pop("verification_expires", None)
+    user.pop("verify_attempts", None)
+    user.pop("verify_locked_until", None)
     _save_users(users)
 
     # No workspace created here — user creates workspaces explicitly via POST /workspaces
@@ -418,8 +434,20 @@ def delete_user(email: str) -> bool:
     if not user:
         return False
     _save_users(users)
+
+    # Remove user from all shared workspaces
+    user_id = user["user_id"]
+    try:
+        from .workspace_store import _load_workspaces, _save_workspaces
+        workspaces = _load_workspaces()
+        for ws in workspaces.values():
+            ws["members"] = [m for m in ws.get("members", []) if m["user_id"] != user_id]
+        _save_workspaces(workspaces)
+    except Exception as e:
+        print(f"[user_store] failed to remove user from workspaces: {e}")
+
     import shutil
-    ws = DATA_DIR / user["user_id"]
+    ws = DATA_DIR / user_id
     if ws.exists():
         shutil.rmtree(ws)
     return True

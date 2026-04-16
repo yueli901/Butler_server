@@ -58,11 +58,38 @@ from app.workspace_store import (
 )
 
 app = FastAPI(title="Butler Agent API", version="0.2.0")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(CORSMiddleware,
+                   allow_origins=["https://api.greybay.org", "https://greybay.org"],
+                   allow_methods=["*"], allow_headers=["*"])
+
+def _validate_id(value: str, name: str = "id") -> str:
+    """Reject path traversal attempts in IDs."""
+    if not value or "/" in value or "\\" in value or ".." in value:
+        raise HTTPException(400, f"Invalid {name}")
+    return value.strip()
+
 
 # In-memory request tracker (MVP — would be DB in production)
 _requests: dict[str, dict] = {}
 _lock = threading.Lock()
+_last_prune = datetime.now()
+
+
+def _prune_requests():
+    """Remove completed/failed entries older than 1 hour. Called periodically."""
+    global _last_prune
+    now = datetime.now()
+    if (now - _last_prune).total_seconds() < 300:  # Max once per 5 min
+        return
+    _last_prune = now
+    cutoff = (now - timedelta(hours=1)).isoformat()
+    stale = [rid for rid, e in _requests.items()
+             if e.get("status") in ("completed", "failed")
+             and (e.get("completed_at") or "") < cutoff]
+    for rid in stale:
+        del _requests[rid]
+    if stale:
+        print(f"[prune] removed {len(stale)} old request entries")
 
 # Per-workspace agent queue — only one agent runs per workspace at a time
 _workspace_locks: dict[str, threading.Lock] = {}
@@ -418,7 +445,8 @@ def _run_agent_task(request_id: str, workspace_id: str, request_text: str, langu
             entry["status"] = "failed"
             entry["stage"] = None
             entry["summary"] = str(e)
-            entry["message"] = traceback.format_exc()[:500]
+            entry["message"] = "Request failed. Please try again."
+            print(f"[agent] error for {request_id}:\n{traceback.format_exc()}")
             entry["completed_at"] = datetime.now().isoformat()
         _ws_broadcast_sync(workspace_id, "request_status_changed",
                            request_id=request_id, status="failed",
@@ -426,6 +454,8 @@ def _run_agent_task(request_id: str, workspace_id: str, request_text: str, langu
 
     finally:
         ws_agent_lock.release()
+        with _lock:
+            _prune_requests()
 
 
 def _status_filter(entry: dict) -> dict:
@@ -735,6 +765,8 @@ async def submit_voice_request(
     audio_bytes = await audio.read()
     if len(audio_bytes) < 1000:
         raise HTTPException(400, "Audio file too small")
+    if len(audio_bytes) > 10 * 1024 * 1024:
+        raise HTTPException(413, "Audio file too large (max 10MB)")
 
     # Transcribe
     try:
@@ -924,6 +956,7 @@ def list_requests(limit: int = 20, user: dict = Depends(get_current_user)):
 @app.post("/request/{request_id}/undo")
 def undo_request_endpoint(request_id: str, user: dict = Depends(get_current_user)):
     """Undo a completed request. Nuclear overwrite."""
+    _validate_id(request_id, "request_id")
     req_dir = REQUESTS_DIR / request_id
     req_json = req_dir / "request.json"
     if not req_json.exists():
@@ -991,6 +1024,7 @@ def undo_request_endpoint(request_id: str, user: dict = Depends(get_current_user
 @app.post("/request/{request_id}/redo")
 def redo_request_endpoint(request_id: str, user: dict = Depends(get_current_user)):
     """Redo a previously undone request."""
+    _validate_id(request_id, "request_id")
     req_dir = REQUESTS_DIR / request_id
     req_json = req_dir / "request.json"
     if not req_json.exists():
@@ -1080,11 +1114,11 @@ def api_sync_workspace_data(workspace_id: str, data: WorkspaceData,
                     seen.add(k)
         return out
 
-    # Capture before-state for diff computation
-    _before_items = read_csv_rows(ws_dir / "items.csv") if (ws_dir / "items.csv").exists() else []
-    _before_shopping = read_csv_rows(ws_dir / "shopping.csv") if (ws_dir / "shopping.csv").exists() else []
-
     with WorkspaceLock(ws_dir):
+        # Capture before-state inside lock to avoid race conditions
+        _before_items = read_csv_rows(ws_dir / "items.csv") if (ws_dir / "items.csv").exists() else []
+        _before_shopping = read_csv_rows(ws_dir / "shopping.csv") if (ws_dir / "shopping.csv").exists() else []
+
         if data.items:
             server_path = ws_dir / "items.csv"
             server_rows = read_csv_rows(server_path) if server_path.exists() else []
@@ -1282,12 +1316,23 @@ def api_restore_snapshot(workspace_id: str, req: RestoreRequest,
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket, token: str = Query("")):
-    """WebSocket for real-time push notifications. Connect with ?token=xxx."""
-    # Must accept before we can close or send
+    """WebSocket for real-time push notifications.
+
+    Auth: token can be in query param (legacy) or first message {"type": "auth", "token": "xxx"}.
+    First-message auth is preferred (token not logged in access logs).
+    """
     await websocket.accept()
 
-    # Validate token
-    user = validate_token(token)
+    # Try query param first (legacy), then wait for first-message auth
+    user = validate_token(token) if token else None
+    if not user:
+        try:
+            first_msg = await asyncio.wait_for(websocket.receive_text(), timeout=10)
+            msg = json.loads(first_msg)
+            if msg.get("type") == "auth":
+                user = validate_token(msg.get("token", ""))
+        except (asyncio.TimeoutError, json.JSONDecodeError, Exception):
+            pass
     if not user:
         await websocket.close(code=4001, reason="Invalid token")
         return
@@ -1296,7 +1341,8 @@ async def websocket_endpoint(websocket: WebSocket, token: str = Query("")):
     try:
 
         while True:
-            data = await websocket.receive_text()
+            # 60s timeout — client must send ping within this window
+            data = await asyncio.wait_for(websocket.receive_text(), timeout=60)
             try:
                 msg = json.loads(data)
             except json.JSONDecodeError:
@@ -1331,10 +1377,10 @@ async def websocket_endpoint(websocket: WebSocket, token: str = Query("")):
 
     except WebSocketDisconnect:
         print(f"[ws] client disconnected normally")
+    except asyncio.TimeoutError:
+        print(f"[ws] client timed out (no ping in 60s)")
     except Exception as e:
-        import traceback
         print(f"[ws] error: {e}")
-        traceback.print_exc()
     finally:
         if client:
             await ws_manager.disconnect(client)
