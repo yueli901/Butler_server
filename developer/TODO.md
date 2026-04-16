@@ -207,117 +207,91 @@ Requires price tracking (from receipts or manual entry). Expansion path, not cor
 
 ### Auth & Security
 
-#### P0: Token in WebSocket URL query string
-Token passed as `?token=xxx` — logged in server/proxy access logs. Move to first-message auth after handshake.
-`WebSocketManager.swift:41`, `api.py:1284`
+#### ~~P0: Token in WebSocket URL query string~~ ✅ DONE
+Token now sent as first message after handshake. Server accepts both (legacy query param + first-message auth). Client no longer puts token in URL.
 
-#### P0: Brute-forceable verification codes
-6-digit code (900K possibilities), no failed-attempt lockout. Uses `random.randint` (predictable PRNG) instead of `secrets`. Add 3-5 attempt limit, switch to `secrets.randbelow`.
-`user_store.py:70, 258-280`
+#### ~~P0: Brute-forceable verification codes~~ ✅ DONE
+Switched to `secrets.randbelow`. Added escalating lockout: 3 failures → 10min lock, 6 → 30min, 9 → 60min (like iPhone unlock). Code invalidated after lockout. Lockout cleared on success.
 
-#### P0: No file locking on user/workspace JSON stores
-Concurrent requests can corrupt `users.json` / `workspaces.json` (read-modify-write without locking). Add `fcntl.flock` or migrate to SQLite.
-`user_store.py:34-47`, `workspace_store.py:28-67`
+#### P0: No file locking on user/workspace JSON stores → SQLite migration
+Concurrent requests can corrupt `users.json` / `workspaces.json`. SQLite migration needed. CSV for inventory data stays — SQLite is only for user/workspace/session metadata. Agent prompts read CSV metadata, not user/workspace JSON, so unaffected.
 
-#### P1: CORS allows all origins
-`allow_origins=["*"]` — any website can make authenticated API requests. Restrict to app domains.
-`api.py:61`
+#### ~~P1: CORS allows all origins~~ ✅ DONE
+Restricted to `greybay.org` domains.
 
-#### P1: Path traversal in workspace_id / request_id
-Used directly in filesystem paths without sanitization. Reject values containing `/`, `..`, `\`.
-`api.py:927-928, 1018-1023`
+#### ~~P1: Path traversal in workspace_id / request_id~~ ✅ DONE
+Added `_validate_id()` — rejects values containing `/`, `..`, `\`.
 
-#### P1: Token validation is O(N) with disk write on every request
-`validate_token` scans all users + writes sliding expiry back to disk on every authenticated call. Migrate to token→user index or SQLite.
-`user_store.py:393-409`
+#### P1: Token validation is O(N) with disk write on every request → SQLite migration
+Part of SQLite migration — token index will make this O(1).
 
-#### P1: Agent errors expose full traceback to client
-`traceback.format_exc()[:500]` stored in response message. Sanitize before returning.
-`api.py:421`
+#### ~~P1: Agent errors expose full traceback to client~~ ✅ DONE
+Error message sanitized to generic "Request failed. Please try again." Traceback printed to server log only.
 
-#### P1: `sys.exit(1)` in server library code
-`load_workspace` kills the entire process on missing workspace. Should raise exception.
-`main.py:118`
+#### ~~P1: `sys.exit(1)` in server library code~~ ✅ DONE
+Replaced with `raise FileNotFoundError`.
 
-#### P2: In-memory rate limiting lost on restart
-`_rate_limits` dict cleared on server restart.
-`api.py:82-84`
+#### P2: In-memory rate limiting lost on restart → SQLite migration
+Part of SQLite migration — rate limits will persist.
 
-#### P2: Email invite codes never expire
-`expires_at = None` for email invites — permanent access if leaked.
-`workspace_store.py:330`
+#### ~~P2: Email invite codes never expire~~ ✅ DONE
+Email invites now expire after 24 hours.
 
-#### P2: Delete account leaves ghost members in shared workspaces
-`delete_user` does not remove user from workspace member lists.
-`user_store.py:414-425`
+#### ~~P2: Delete account leaves ghost members in shared workspaces~~ ✅ DONE
+`delete_user` now removes user from all shared workspace member lists.
 
 ### Data Integrity
 
-#### P1: WorkspaceLock not in try/finally — can deadlock
-`ws_lock.__enter__()` / `__exit__()` without try/finally. Exception = permanent deadlock on that workspace.
-`main.py:246-247, 292, 524`
+#### ~~P1: WorkspaceLock not in try/finally — can deadlock~~ ✅ DONE
+Refactored to try/finally with `_run_locked` inner function. Lock always released.
 
-#### P1: CSV uses "name" as primary key — rename = data loss
-No UUID-based row identity. Duplicate names silently overwrite. Rename creates orphan + new entry.
-`diff_checker.py:18-19`, `api.py:1091-1092`
+#### P1: CSV uses "name" as primary key — Won't Fix
+Correct for inventory use case: one row per item. Duplicate names are a user error. Agent also works this way. Renaming is an agent behavior concern, not a schema issue.
 
-#### P1: Undo unconditionally deletes added rows even if modified since
-Reverse diff removes "added" rows by name without checking if they were subsequently modified by another operation.
-`snapshot_manager.py:324-326`
+#### ~~P1: Undo unconditionally deletes added rows even if modified since~~ ✅ DONE
+Now checks if row was modified since original add. Unmodified → hard-delete. Modified → soft-delete (qty=0).
 
-#### P2: Before-state for sync diff captured outside workspace lock
-Race condition: another sync can modify CSV between before-state capture and lock acquisition.
-`api.py:1084-1085`
+#### ~~P2: Before-state for sync diff captured outside workspace lock~~ ✅ DONE
+Moved before-state capture inside WorkspaceLock.
 
-#### P2: `_requests` dict grows unbounded (memory leak)
-Never pruned. Grows with every request over the lifetime of the server process.
-`api.py:63-64`
+#### ~~P2: `_requests` dict grows unbounded (memory leak)~~ ✅ DONE
+Auto-prune after each agent task: completed entries older than 1 hour removed.
 
 ### Networking
 
-#### P1: No server-side WebSocket heartbeat timeout
-Dead client connections accumulate indefinitely. Server should enforce a ping timeout.
-`api.py:1283-1341`
+#### ~~P1: No server-side WebSocket heartbeat timeout~~ ✅ DONE
+60-second `asyncio.wait_for` timeout on receive. Dead connections cleaned up.
 
-#### P2: No audio file size limit on voice endpoint
-Only minimum check (1000 bytes). No maximum — potential memory/cost abuse.
-`api.py:736`
+#### ~~P2: No audio file size limit on voice endpoint~~ ✅ DONE
+Added 10MB server-side max. Client has 60s cap, but server now also enforces.
 
 #### P2: Sync response conflicts not surfaced to user
-Server returns `{"status": "conflicts"}` but client ignores it entirely.
-`ButlerAPIClient.swift:448`, `MutationLogger.swift:44-45`
+Still pending — requires iOS UI for conflict notification.
 
 ### iOS
 
 #### P2: Closures capture SwiftUI View struct by value
-`setupWebSocket` captures `[self]` but RootTabView is a struct — captured properties may be stale.
-`RootTabView.swift:446-465`
+Known SwiftUI limitation. Low-risk since callbacks are reset on each `setupWebSocket` call.
 
-#### P2: No HTTP status checking on several API calls
-`listWorkspaces`, `getWorkspaceData`, `getMembers` don't check response status. Error bodies cause confusing decode failures.
-`ButlerAPIClient.swift:211-250`
+#### ~~P2: No HTTP status checking on several API calls~~ ✅ DONE
+Added status checks to `createWorkspace`, `listWorkspaces`, `getMembers`.
 
 #### P3: AVAudioSession not deactivated after recording
-`.duckOthers` reduces other app volume but is never restored.
-`VoiceRecorder.swift:149`
+Low priority — only affects background audio volume.
 
 #### P3: No accessibility labels on custom tab bar
-VoiceOver users cannot navigate the custom tab bar or mic button.
-`RootTabView.swift:803-884`
+Pending — requires UI accessibility audit.
 
 ### Server Architecture
 
 #### P1: `@app.on_event("startup")` deprecated in modern FastAPI
-Should use lifespan handlers. Untracked async tasks have no clean shutdown.
-`api.py:1343`
+Pending — migrate to lifespan handlers.
 
-#### P1: History endpoint scans all request dirs on disk (O(N))
-No index or database — reads `request.json` + `result.json` per entry. Degrades with history size.
-`api.py:828-874`
+#### P1: History endpoint scans all request dirs on disk (O(N)) → SQLite migration
+Part of SQLite migration — request history will be indexed.
 
-#### P2: DateFormatter created inside loops (iOS performance)
-Expensive to construct. Should be created once outside the loop.
-`WorkspaceSyncManager.swift:46-54`
+#### ~~P2: DateFormatter created inside loops (iOS performance)~~ ✅ DONE
+Moved outside loop — created once, reused for all rows.
 
 ### Future Platform
 #### Push notifications (APNs, replace polling)
