@@ -104,15 +104,13 @@ def _get_workspace_agent_lock(workspace_id: str) -> threading.Lock:
         return _workspace_locks[workspace_id]
 
 
-# ── Rate limiting ──
+# ── Rate limiting (SQLite-backed, survives restarts) ──
 
-_rate_limits: dict[str, list[float]] = {}  # IP → list of timestamps
-RATE_LIMIT_WINDOW = 60  # seconds
-RATE_LIMIT_MAX = 5  # attempts per window
+RATE_LIMIT_WINDOW = 60
+RATE_LIMIT_MAX = 5
 
 
 def _get_client_ip(request: Request) -> str:
-    """Get real client IP, accounting for nginx proxy."""
     forwarded = request.headers.get("x-forwarded-for")
     if forwarded:
         return forwarded.split(",")[0].strip()
@@ -120,17 +118,23 @@ def _get_client_ip(request: Request) -> str:
 
 
 def _check_rate_limit(request: Request):
-    """Raise 429 if IP exceeds login attempt limit."""
-    import time
+    from app.db import get_db
     ip = _get_client_ip(request)
-    now = time.time()
-    with _lock:
-        attempts = _rate_limits.get(ip, [])
-        attempts = [t for t in attempts if now - t < RATE_LIMIT_WINDOW]
-        if len(attempts) >= RATE_LIMIT_MAX:
-            raise HTTPException(429, "Too many attempts. Try again in a minute.")
-        attempts.append(now)
-        _rate_limits[ip] = attempts
+    now = datetime.now().isoformat()
+    cutoff = (datetime.now() - timedelta(seconds=RATE_LIMIT_WINDOW)).isoformat()
+
+    db = get_db()
+    row = db.execute("SELECT count, window_start FROM rate_limits WHERE key = ?", (ip,)).fetchone()
+    if row:
+        if row["window_start"] > cutoff:
+            if row["count"] >= RATE_LIMIT_MAX:
+                raise HTTPException(429, "Too many attempts. Try again in a minute.")
+            db.execute("UPDATE rate_limits SET count = count + 1 WHERE key = ?", (ip,))
+        else:
+            db.execute("UPDATE rate_limits SET count = 1, window_start = ? WHERE key = ?", (now, ip))
+    else:
+        db.execute("INSERT INTO rate_limits (key, count, window_start) VALUES (?, 1, ?)", (ip, now))
+    db.commit()
 
 
 # ── Auth dependency ──
@@ -1388,11 +1392,17 @@ async def websocket_endpoint(websocket: WebSocket, token: str = Query("")):
 
 @app.on_event("startup")
 async def startup():
-    """Capture event loop, test SMTP, start daily scheduler."""
+    """Initialize SQLite, capture event loop, test SMTP, start scheduler."""
     global _main_event_loop
     _main_event_loop = asyncio.get_running_loop()
 
-    # Test SMTP connection (in thread to avoid blocking async loop)
+    # Initialize SQLite database + migrate from JSON
+    from app.db import init_db, migrate_from_json
+    init_db()
+    migrate_from_json()
+    print("[startup] SQLite database initialized")
+
+    # Test SMTP connection (in thread)
     from app.config import SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS
     if SMTP_USER and SMTP_PASS:
         def _test_smtp():
@@ -1403,11 +1413,8 @@ async def startup():
                     if attempt > 0:
                         time.sleep(5)
                     s = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15)
-                    s.ehlo()
-                    s.starttls()
-                    s.ehlo()
-                    s.login(SMTP_USER, SMTP_PASS)
-                    s.quit()
+                    s.ehlo(); s.starttls(); s.ehlo()
+                    s.login(SMTP_USER, SMTP_PASS); s.quit()
                     print(f"[startup] SMTP OK ({SMTP_USER} via {SMTP_HOST})")
                     return
                 except Exception as e:
@@ -1415,20 +1422,21 @@ async def startup():
                         print(f"[startup] SMTP attempt {attempt + 1} failed: {e}, retrying...")
                     else:
                         print(f"[startup] SMTP FAILED after 3 attempts: {e}")
-                        print(f"[startup] Email sending may still work — this is just a connectivity test")
+                        print(f"[startup] Email sending may still work — just a connectivity test")
         threading.Thread(target=_test_smtp, daemon=True).start()
     else:
-        print("[startup] SMTP not configured — verification codes will print to console")
+        print("[startup] SMTP not configured")
 
-    # Ensure all workspaces have at least one snapshot on startup
+    # Ensure snapshots exist
     def _ensure_snapshots():
         try:
             run_daily_maintenance()
-            print("[startup] initial snapshot check complete")
+            print("[startup] snapshot check complete")
         except Exception as e:
             print(f"[startup] snapshot check failed: {e}")
     threading.Thread(target=_ensure_snapshots, daemon=True).start()
 
+    # Daily scheduler
     async def _daily_scheduler():
         while True:
             now = datetime.now()

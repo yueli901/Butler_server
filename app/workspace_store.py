@@ -1,15 +1,11 @@
-"""Workspace store — multi-user workspace management with invite system.
+"""Workspace store — SQLite-backed multi-user workspace management with invite system.
 
-Workspaces stored at: data/workspaces.json
-Each workspace's data at: data/workspaces/<workspace_id>/
-
-Roles: owner, editor
-Invite methods: QR code (1-min expiry), email link (single-use, no expiry)
+Workspace data (CSVs) still lives at: data/workspaces/<workspace_id>/
+Metadata (members, invites, settings) is in SQLite.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 import secrets
 import shutil
@@ -17,54 +13,12 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from .config import DATA_DIR
+from .db import get_db
 
-WORKSPACES_FILE = DATA_DIR / "workspaces.json"
 WORKSPACES_DIR = DATA_DIR / "workspaces"
 QR_INVITE_EXPIRY_SECONDS = 60
 
-
-# ── Persistence ──
-
-def _load_workspaces() -> dict:
-    if WORKSPACES_FILE.exists():
-        ws = json.loads(WORKSPACES_FILE.read_text(encoding="utf-8"))
-        if _normalize_workspace_members(ws):
-            _save_workspaces(ws)
-        return ws
-    return {}
-
-
-def _normalize_workspace_members(workspaces: dict) -> bool:
-    """Best-effort schema migration for workspace members.
-
-    Ensures each member has `joined_at`:
-    - owner: backfill to workspace `created_at` when missing
-    - non-owner: backfill to "now" when missing (safer default)
-    """
-    changed = False
-    now_iso = datetime.now().isoformat()
-    for ws in workspaces.values():
-        ws_created = str(ws.get("created_at", "")).strip() or now_iso
-        members = ws.get("members", [])
-        if not isinstance(members, list):
-            continue
-        for m in members:
-            if not isinstance(m, dict):
-                continue
-            joined = str(m.get("joined_at", "")).strip()
-            if joined:
-                continue
-            if m.get("role") == "owner":
-                m["joined_at"] = ws_created
-            else:
-                m["joined_at"] = now_iso
-            changed = True
-    return changed
-
-
-def _save_workspaces(ws: dict):
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    WORKSPACES_FILE.write_text(json.dumps(ws, ensure_ascii=False, indent=2), encoding="utf-8")
+DEFAULT_SETTINGS = {"language": "en", "reminder_enabled": True, "reminder_hour": 9, "reminder_minute": 30}
 
 
 def _workspace_dir(workspace_id: str) -> Path:
@@ -72,7 +26,6 @@ def _workspace_dir(workspace_id: str) -> Path:
 
 
 def _init_workspace_data(workspace_id: str):
-    """Create workspace directory with empty CSVs."""
     d = _workspace_dir(workspace_id)
     d.mkdir(parents=True, exist_ok=True)
 
@@ -95,10 +48,8 @@ def _generate_id() -> str:
 
 
 def _generate_invite_code(method: str = "qr") -> str:
-    """Generate invite code. QR/email links use long token. Manual entry uses short readable code."""
     if method == "email":
-        return secrets.token_urlsafe(24)  # Long, embedded in URL
-    # Short, human-readable: 8 chars, no ambiguous characters (0/O, 1/l/I)
+        return secrets.token_urlsafe(24)
     alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
     return "".join(secrets.choice(alphabet) for _ in range(8))
 
@@ -106,126 +57,103 @@ def _generate_invite_code(method: str = "qr") -> str:
 # ── CRUD ──
 
 def create_workspace(name: str, owner_user_id: str) -> dict:
-    """Create a new workspace. Returns workspace dict."""
-    workspaces = _load_workspaces()
+    db = get_db()
     ws_id = _generate_id()
-    created_at = datetime.now().isoformat()
+    now = datetime.now().isoformat()
+    settings = json.dumps(DEFAULT_SETTINGS, ensure_ascii=False)
 
-    ws = {
-        "workspace_id": ws_id,
-        "name": name.strip() or "Home",
-        "members": [
-            {"user_id": owner_user_id, "role": "owner", "joined_at": created_at},
-        ],
-        "settings": {
-            "language": "en",
-            "reminder_enabled": True,
-            "reminder_hour": 9,
-            "reminder_minute": 30,
-        },
-        "invites": [],
-        "created_by": owner_user_id,
-        "created_at": created_at,
-    }
+    db.execute("INSERT INTO workspaces (workspace_id, name, created_by, created_at, settings_json) VALUES (?, ?, ?, ?, ?)",
+               (ws_id, name.strip() or "Home", owner_user_id, now, settings))
+    db.execute("INSERT INTO workspace_members (workspace_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)",
+               (ws_id, owner_user_id, "owner", now))
+    db.commit()
 
-    workspaces[ws_id] = ws
-    _save_workspaces(workspaces)
     _init_workspace_data(ws_id)
 
-    # Create initial snapshot so Restore Backup is available immediately
     from .snapshot_manager import create_daily_snapshot
     create_daily_snapshot(f"workspaces/{ws_id}")
 
-    return {"workspace_id": ws_id, "name": ws["name"], "role": "owner"}
+    return {"workspace_id": ws_id, "name": name.strip() or "Home", "role": "owner"}
 
 
 def list_user_workspaces(user_id: str) -> list[dict]:
-    """List all workspaces a user is a member of."""
-    workspaces = _load_workspaces()
+    db = get_db()
+    rows = db.execute("""
+        SELECT w.workspace_id, w.name, w.settings_json, m.role,
+               (SELECT COUNT(*) FROM workspace_members WHERE workspace_id = w.workspace_id) as member_count
+        FROM workspaces w
+        JOIN workspace_members m ON w.workspace_id = m.workspace_id
+        WHERE m.user_id = ?
+    """, (user_id,)).fetchall()
+
     result = []
-    for ws in workspaces.values():
-        for member in ws.get("members", []):
-            if member["user_id"] == user_id:
-                defaults = {"language": "en", "reminder_enabled": True, "reminder_hour": 9, "reminder_minute": 30}
-                settings = {**defaults, **ws.get("settings", {})}
-                result.append({
-                    "workspace_id": ws["workspace_id"],
-                    "name": ws["name"],
-                    "role": member["role"],
-                    "member_count": len(ws["members"]),
-                    "settings": settings,
-                })
-                break
+    for r in rows:
+        settings = {**DEFAULT_SETTINGS, **json.loads(r["settings_json"] or "{}")}
+        result.append({
+            "workspace_id": r["workspace_id"],
+            "name": r["name"],
+            "role": r["role"],
+            "member_count": r["member_count"],
+            "settings": settings,
+        })
     return result
 
 
 def get_workspace(workspace_id: str) -> dict | None:
-    """Get workspace details."""
-    workspaces = _load_workspaces()
-    return workspaces.get(workspace_id)
+    db = get_db()
+    ws = db.execute("SELECT * FROM workspaces WHERE workspace_id = ?", (workspace_id,)).fetchone()
+    return dict(ws) if ws else None
 
 
 def get_workspace_dir(workspace_id: str) -> Path:
-    """Get the data directory for a workspace."""
     return _workspace_dir(workspace_id)
 
 
 def get_workspace_settings(workspace_id: str) -> dict:
-    """Get workspace settings. Returns defaults if not set."""
-    workspaces = _load_workspaces()
-    ws = workspaces.get(workspace_id)
+    db = get_db()
+    ws = db.execute("SELECT settings_json FROM workspaces WHERE workspace_id = ?", (workspace_id,)).fetchone()
     if not ws:
         return {}
-    defaults = {"language": "en", "reminder_enabled": True, "reminder_hour": 9, "reminder_minute": 30}
-    settings = ws.get("settings", {})
-    return {**defaults, **settings}
+    return {**DEFAULT_SETTINGS, **json.loads(ws["settings_json"] or "{}")}
 
 
 def update_workspace_settings(workspace_id: str, settings: dict, user_id: str) -> bool:
-    """Update workspace settings. Only owner can change."""
-    workspaces = _load_workspaces()
-    ws = workspaces.get(workspace_id)
+    if get_user_role(workspace_id, user_id) != "owner":
+        return False
+    db = get_db()
+    ws = db.execute("SELECT settings_json FROM workspaces WHERE workspace_id = ?", (workspace_id,)).fetchone()
     if not ws:
         return False
-    if not _is_owner(ws, user_id):
-        return False
 
-    current = ws.get("settings", {})
+    current = json.loads(ws["settings_json"] or "{}")
     allowed_keys = {"language", "reminder_enabled", "reminder_hour", "reminder_minute"}
     for k, v in settings.items():
         if k in allowed_keys:
             current[k] = v
-    ws["settings"] = current
-    _save_workspaces(workspaces)
+
+    db.execute("UPDATE workspaces SET settings_json = ? WHERE workspace_id = ?",
+               (json.dumps(current, ensure_ascii=False), workspace_id))
+    db.commit()
     return True
 
 
 def rename_workspace(workspace_id: str, new_name: str, user_id: str) -> bool:
-    """Rename workspace. Only owner can rename."""
-    workspaces = _load_workspaces()
-    ws = workspaces.get(workspace_id)
-    if not ws:
+    if get_user_role(workspace_id, user_id) != "owner":
         return False
-    if not _is_owner(ws, user_id):
-        return False
-    ws["name"] = new_name.strip()
-    _save_workspaces(workspaces)
+    db = get_db()
+    db.execute("UPDATE workspaces SET name = ? WHERE workspace_id = ?",
+               (new_name.strip(), workspace_id))
+    db.commit()
     return True
 
 
 def delete_workspace(workspace_id: str, user_id: str) -> bool:
-    """Delete workspace and all data. Only owner can delete."""
-    workspaces = _load_workspaces()
-    ws = workspaces.get(workspace_id)
-    if not ws:
+    if get_user_role(workspace_id, user_id) != "owner":
         return False
-    if not _is_owner(ws, user_id):
-        return False
+    db = get_db()
+    db.execute("DELETE FROM workspaces WHERE workspace_id = ?", (workspace_id,))
+    db.commit()
 
-    del workspaces[workspace_id]
-    _save_workspaces(workspaces)
-
-    # Remove data directory
     d = _workspace_dir(workspace_id)
     if d.exists():
         shutil.rmtree(d)
@@ -233,189 +161,143 @@ def delete_workspace(workspace_id: str, user_id: str) -> bool:
 
 
 def leave_workspace(workspace_id: str, user_id: str) -> bool:
-    """Leave a workspace. Owner cannot leave (must delete instead)."""
-    workspaces = _load_workspaces()
-    ws = workspaces.get(workspace_id)
-    if not ws:
+    if get_user_role(workspace_id, user_id) == "owner":
         return False
-    if _is_owner(ws, user_id):
-        return False  # Owner cannot leave, must delete
-
-    ws["members"] = [m for m in ws["members"] if m["user_id"] != user_id]
-    _save_workspaces(workspaces)
+    db = get_db()
+    db.execute("DELETE FROM workspace_members WHERE workspace_id = ? AND user_id = ?",
+               (workspace_id, user_id))
+    db.commit()
     return True
 
 
 def remove_member(workspace_id: str, target_user_id: str, requesting_user_id: str) -> bool:
-    """Remove a member. Only owner can remove others."""
-    workspaces = _load_workspaces()
-    ws = workspaces.get(workspace_id)
-    if not ws:
-        return False
-    if not _is_owner(ws, requesting_user_id):
+    if get_user_role(workspace_id, requesting_user_id) != "owner":
         return False
     if target_user_id == requesting_user_id:
-        return False  # Can't remove yourself
-
-    ws["members"] = [m for m in ws["members"] if m["user_id"] != target_user_id]
-    _save_workspaces(workspaces)
+        return False
+    db = get_db()
+    db.execute("DELETE FROM workspace_members WHERE workspace_id = ? AND user_id = ?",
+               (workspace_id, target_user_id))
+    db.commit()
     return True
 
 
 # ── Permission checks ──
 
-def _is_owner(ws: dict, user_id: str) -> bool:
-    return any(m["user_id"] == user_id and m["role"] == "owner" for m in ws.get("members", []))
-
-
-def _is_member(ws: dict, user_id: str) -> bool:
-    return any(m["user_id"] == user_id for m in ws.get("members", []))
-
-
 def get_user_role(workspace_id: str, user_id: str) -> str | None:
-    """Get user's role in a workspace. Returns 'owner', 'editor', or None."""
-    workspaces = _load_workspaces()
-    ws = workspaces.get(workspace_id)
-    if not ws:
-        return None
-    for m in ws.get("members", []):
-        if m["user_id"] == user_id:
-            return m["role"]
-    return None
+    db = get_db()
+    row = db.execute("SELECT role FROM workspace_members WHERE workspace_id = ? AND user_id = ?",
+                     (workspace_id, user_id)).fetchone()
+    return row["role"] if row else None
 
 
 def check_permission(workspace_id: str, user_id: str, action: str) -> bool:
-    """Check if user has permission for action in workspace.
-
-    Actions: 'view', 'edit', 'invite', 'rename', 'delete'
-    """
     role = get_user_role(workspace_id, user_id)
     if not role:
         return False
-
     if role == "owner":
-        return True  # Owner can do everything
-
+        return True
     if role == "editor":
         return action in ("view", "edit")
-
     return False
 
 
 # ── Invites ──
 
 def create_invite(workspace_id: str, user_id: str, method: str = "qr") -> dict | None:
-    """Create an invite code. method='qr' (1-min expiry) or 'email' (no expiry, single-use).
-    Only owner can invite.
-    """
-    workspaces = _load_workspaces()
-    ws = workspaces.get(workspace_id)
-    if not ws:
+    if get_user_role(workspace_id, user_id) != "owner":
         return None
-    if not _is_owner(ws, user_id):
+    db = get_db()
+    ws = db.execute("SELECT name FROM workspaces WHERE workspace_id = ?", (workspace_id,)).fetchone()
+    if not ws:
         return None
 
     code = _generate_invite_code(method)
-    invite = {
-        "code": code,
-        "workspace_id": workspace_id,
-        "role": "editor",
-        "created_by": user_id,
-        "created_at": datetime.now().isoformat(),
-        "method": method,
-    }
-
+    now = datetime.now().isoformat()
     if method == "qr":
-        invite["expires_at"] = (datetime.now() + timedelta(seconds=QR_INVITE_EXPIRY_SECONDS)).isoformat()
+        expires_at = (datetime.now() + timedelta(seconds=QR_INVITE_EXPIRY_SECONDS)).isoformat()
     else:
-        invite["expires_at"] = (datetime.now() + timedelta(hours=24)).isoformat()
+        expires_at = (datetime.now() + timedelta(hours=24)).isoformat()
 
-    # Clean up expired invites while we're here
-    ws["invites"] = [
-        inv for inv in ws.get("invites", [])
-        if not inv.get("expires_at") or datetime.now() < datetime.fromisoformat(inv["expires_at"])
-    ]
+    db.execute("""
+        INSERT INTO workspace_invites (code, workspace_id, role, created_by, created_at, method, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+    """, (code, workspace_id, "editor", user_id, now, method, expires_at))
 
-    ws["invites"].append(invite)
-    _save_workspaces(workspaces)
+    # Clean expired invites
+    db.execute("DELETE FROM workspace_invites WHERE expires_at IS NOT NULL AND expires_at < ?",
+               (datetime.now().isoformat(),))
+    db.commit()
 
-    return {"code": code, "workspace_name": ws["name"], "expires_at": invite["expires_at"]}
+    return {"code": code, "workspace_name": ws["name"], "expires_at": expires_at}
 
 
 def accept_invite(code: str, user_id: str) -> dict | None:
-    """Accept an invite code. Returns workspace info or None if invalid/expired."""
-    workspaces = _load_workspaces()
+    db = get_db()
+    invite = db.execute("SELECT * FROM workspace_invites WHERE code = ? AND used = 0", (code,)).fetchone()
+    if not invite:
+        return None
 
-    for ws in workspaces.values():
-        for invite in ws.get("invites", []):
-            if invite["code"] != code:
-                continue
+    # Check expiry
+    if invite["expires_at"] and datetime.now() > datetime.fromisoformat(invite["expires_at"]):
+        return None
 
-            # Check expiry
-            if invite.get("expires_at"):
-                if datetime.now() > datetime.fromisoformat(invite["expires_at"]):
-                    return None  # Expired
+    workspace_id = invite["workspace_id"]
+    ws = db.execute("SELECT name FROM workspaces WHERE workspace_id = ?", (workspace_id,)).fetchone()
+    if not ws:
+        return None
 
-            # Check if already a member
-            if _is_member(ws, user_id):
-                return {
-                    "workspace_id": ws["workspace_id"],
-                    "name": ws["name"],
-                    "role": get_user_role(ws["workspace_id"], user_id),
-                    "already_member": True,
-                }
+    # Check if already a member
+    existing = db.execute("SELECT role FROM workspace_members WHERE workspace_id = ? AND user_id = ?",
+                          (workspace_id, user_id)).fetchone()
+    if existing:
+        return {
+            "workspace_id": workspace_id,
+            "name": ws["name"],
+            "role": existing["role"],
+            "already_member": True,
+        }
 
-            # Add as member
-            ws["members"].append({
-                "user_id": user_id,
-                "role": invite["role"],
-                "joined_at": datetime.now().isoformat(),
-            })
+    # Add as member
+    db.execute("INSERT INTO workspace_members (workspace_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)",
+               (workspace_id, user_id, invite["role"], datetime.now().isoformat()))
 
-            # Remove single-use invite (email invites) or expired QR invites
-            ws["invites"] = [inv for inv in ws["invites"] if inv["code"] != code]
+    # Mark invite as used
+    db.execute("UPDATE workspace_invites SET used = 1 WHERE code = ?", (code,))
+    db.commit()
 
-            _save_workspaces(workspaces)
-
-            return {
-                "workspace_id": ws["workspace_id"],
-                "name": ws["name"],
-                "role": invite["role"],
-                "already_member": False,
-            }
-
-    return None  # Code not found
+    return {
+        "workspace_id": workspace_id,
+        "name": ws["name"],
+        "role": invite["role"],
+        "already_member": False,
+    }
 
 
 def get_members(workspace_id: str) -> list[dict] | None:
-    """Get list of workspace members with roles."""
-    workspaces = _load_workspaces()
-    ws = workspaces.get(workspace_id)
+    db = get_db()
+    ws = db.execute("SELECT workspace_id FROM workspaces WHERE workspace_id = ?", (workspace_id,)).fetchone()
     if not ws:
         return None
 
-    from .user_store import get_user_by_id
-    members = []
-    for m in ws.get("members", []):
-        user = get_user_by_id(m["user_id"])
-        members.append({
-            "user_id": m["user_id"],
-            "role": m["role"],
-            "joined_at": m.get("joined_at"),
-            "email": user["email"] if user else "unknown",
-            "name": user["name"] if user else "unknown",
-        })
-    return members
+    rows = db.execute("""
+        SELECT m.user_id, m.role, m.joined_at, u.email, u.name
+        FROM workspace_members m
+        LEFT JOIN users u ON m.user_id = u.user_id
+        WHERE m.workspace_id = ?
+    """, (workspace_id,)).fetchall()
+
+    return [{
+        "user_id": r["user_id"],
+        "role": r["role"],
+        "joined_at": r["joined_at"],
+        "email": r["email"] or "unknown",
+        "name": r["name"] or "unknown",
+    } for r in rows]
 
 
 def get_member_joined_at(workspace_id: str, user_id: str) -> str | None:
-    """Get member joined_at timestamp in ISO format, if present."""
-    workspaces = _load_workspaces()
-    ws = workspaces.get(workspace_id)
-    if not ws:
-        return None
-    for m in ws.get("members", []):
-        if m.get("user_id") == user_id:
-            joined_at = str(m.get("joined_at", "")).strip()
-            return joined_at or None
-    return None
+    db = get_db()
+    row = db.execute("SELECT joined_at FROM workspace_members WHERE workspace_id = ? AND user_id = ?",
+                     (workspace_id, user_id)).fetchone()
+    return row["joined_at"] if row else None
