@@ -1075,6 +1075,42 @@ def list_workspace_history(workspace_id: str, limit: int = 50,
     return entries[:limit]
 
 
+@app.delete("/workspaces/{workspace_id}/history/{request_id}")
+def delete_history_entry(workspace_id: str, request_id: str,
+                         user: dict = Depends(get_current_user)):
+    """Delete a single history entry. Any member with edit permission can delete.
+
+    Note: this only removes the history record; it does NOT undo the changes.
+    Use /undo if you want to reverse the actions.
+    """
+    _validate_id(workspace_id, "workspace_id")
+    _validate_id(request_id, "request_id")
+    if not check_permission(workspace_id, user["user_id"], "edit"):
+        raise HTTPException(403, "No edit permission")
+
+    # Remove from in-memory tracker
+    with _lock:
+        if request_id in _requests:
+            entry = _requests[request_id]
+            entry_ws = entry.get("workspace_id") or entry.get("user_id", "")
+            if entry_ws == workspace_id:
+                del _requests[request_id]
+
+    # Remove from disk
+    req_dir = REQUESTS_DIR / request_id
+    if req_dir.exists():
+        try:
+            meta_path = req_dir / "request.json"
+            if meta_path.exists():
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if meta.get("user") == workspace_id:
+                    shutil.rmtree(req_dir, ignore_errors=True)
+        except Exception as e:
+            print(f"[history] delete error: {e}")
+
+    return {"status": "ok"}
+
+
 @app.delete("/workspaces/{workspace_id}/history")
 def clear_workspace_history(workspace_id: str, user: dict = Depends(get_current_user)):
     """Clear all history for a workspace. Owner only."""
