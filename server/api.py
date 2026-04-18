@@ -268,7 +268,14 @@ def _record_sync_history(workspace_id: str, user: dict, accepted: int,
         return
 
     diff_text = format_diff_text(diffs)
-    placeholder = f"Manual edit ({accepted} changes)"
+    # Localized placeholder (shown until LLM summarizer produces a clean title)
+    _ws_lang = get_workspace_settings(workspace_id).get("language", "en")
+    if _ws_lang.startswith("zh"):
+        placeholder = f"手动编辑（{accepted} 项更改）"
+    elif _ws_lang.startswith("ja"):
+        placeholder = f"手動編集({accepted} 件変更)"
+    else:
+        placeholder = f"Manual edit ({accepted} changes)"
     now = datetime.now().isoformat()
 
     (req_dir / "final_diff.json").write_text(
@@ -349,6 +356,10 @@ def _record_sync_history(workspace_id: str, user: dict, accepted: int,
                 result["plan"]["intent"] = summary
                 result_json_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
 
+            # Broadcast so clients reload history and see the localized summary
+            _ws_broadcast_sync(workspace_id, "request_status_changed",
+                               request_id=request_id, status="completed",
+                               summary=summary, message=summary)
             print(f"[sync-history] summarized {request_id}: {summary}")
         except Exception as e:
             print(f"[sync-history] summary failed for {request_id}: {e}")
@@ -996,6 +1007,10 @@ async def submit_voice_request(
                 with _lock:
                     if request_id in _requests:
                         _requests[request_id]["summary"] = title
+                # Broadcast the updated title so clients reload history
+                _ws_broadcast_sync(workspace_id, "request_status_changed",
+                                   request_id=request_id, status="running",
+                                   summary=title, message="")
                 print(f"[title] {request_id}: {title}")
         except Exception as e:
             print(f"[title] failed: {e}")
