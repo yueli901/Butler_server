@@ -927,6 +927,30 @@ def submit_request(req: AgentRequest, background_tasks: BackgroundTasks,
     background_tasks.add_task(_run_agent_task, request_id, workspace_id,
                               req.request_text, req.language)
 
+    # Parallel: generate concise title in workspace language (same path as voice requests)
+    ws_settings = get_workspace_settings(workspace_id)
+    lang_code = ws_settings.get("language", req.language or "en")
+    lang_name = {"zh-Hans": "Simplified Chinese", "zh-Hant": "Traditional Chinese",
+                 "ja": "Japanese", "en": "English"}.get(lang_code, "English")
+
+    def _summarize_text_title():
+        try:
+            from app.agent_interface import summarize_request_title
+            # For text requests we only have one "transcription" — pass it as both
+            # apple_text and whisper_text so the prompt sees consistent input.
+            title = summarize_request_title(req.request_text, req.request_text, lang_name)
+            if title:
+                with _lock:
+                    if request_id in _requests:
+                        _requests[request_id]["summary"] = title
+                _ws_broadcast_sync(workspace_id, "request_status_changed",
+                                   request_id=request_id, status="running",
+                                   summary=title, message="")
+                print(f"[title-text] {request_id}: {title}")
+        except Exception as e:
+            print(f"[title-text] failed: {e}")
+    threading.Thread(target=_summarize_text_title, daemon=True).start()
+
     return RequestStatus(**_status_filter(entry))
 
 
