@@ -117,6 +117,17 @@ def init_db():
         count INTEGER NOT NULL DEFAULT 0,
         window_start TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS user_devices (
+        device_token TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        platform TEXT NOT NULL DEFAULT 'ios',
+        created_at TEXT NOT NULL,
+        last_seen_at TEXT NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_user_devices_user ON user_devices(user_id);
     """)
     db.commit()
 

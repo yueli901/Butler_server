@@ -49,6 +49,8 @@ from app.user_store import (register as user_register, login as user_login,
                              reset_password)
 from app.transcriber import transcribe as whisper_transcribe
 from app.ws_manager import ws_manager
+from app import notifications
+from app.notifications import notify as notify_event
 from app.workspace_store import (
     create_workspace, list_user_workspaces, rename_workspace,
     delete_workspace, leave_workspace, remove_member, get_workspace_dir,
@@ -367,12 +369,21 @@ def _record_sync_history(workspace_id: str, user: dict, accepted: int,
     threading.Thread(target=_summarize, daemon=True).start()
 
 
-# Captured at startup — background threads use this to schedule WebSocket broadcasts
+# Captured at startup — background threads use this to schedule WebSocket broadcasts.
+# Kept here as a module-level variable for backwards compatibility, but the
+# canonical owner of the loop is `app.notifications` (set via set_event_loop at
+# startup). `_ws_broadcast_sync` remains for low-level status-tick broadcasts
+# (request stage changes, title summaries) that don't map to a named event type.
 _main_event_loop: asyncio.AbstractEventLoop | None = None
 
 
 def _ws_broadcast_sync(workspace_id: str, msg_type: str, **kwargs):
-    """Broadcast WebSocket message from a sync (non-async) context."""
+    """Low-level WS broadcast for per-request status ticks (planning/running/completed).
+
+    For named workspace events (inventory changes, membership changes, etc.)
+    call `notify_event(workspace_id, event_type, ...)` instead — it handles
+    both WebSocket and push notifications through a single registry.
+    """
     loop = _main_event_loop
     if loop is None or loop.is_closed():
         return
@@ -457,8 +468,10 @@ def _run_agent_task(request_id: str, workspace_id: str, request_text: str, langu
                            request_id=request_id, status=status,
                            message=entry.get("message", ""),
                            summary=entry.get("summary", ""))
-        if status == "completed":
-            _ws_broadcast_sync(workspace_id, "workspace_data_changed")
+        if status == "completed" and entry.get("applied"):
+            notify_event(workspace_id, "inventory_changed",
+                         actor_user_id=requested_by_user_id,
+                         context={"summary": entry.get("summary", "")})
 
     except Exception as e:
         with _lock:
@@ -567,6 +580,49 @@ def auth_delete_account(user: dict = Depends(get_current_user)):
     return {"status": "ok", "message": "Account and all data deleted"}
 
 
+# ── Push notification device registration ──
+
+class DeviceTokenRequest(BaseModel):
+    device_token: str
+    platform: str = "ios"
+
+
+@app.post("/user/device-token")
+def register_device_token(req: DeviceTokenRequest, user: dict = Depends(get_current_user)):
+    """Register (or refresh) an APNs device token for the current user.
+
+    Clients should call this on every launch and whenever the OS rotates the
+    token (AppDelegate didRegisterForRemoteNotifications). Token is unique per
+    install — re-registering transfers ownership to the current user (handles
+    the case of a shared device switching accounts).
+    """
+    from app import apns
+    token = (req.device_token or "").strip()
+    if not token or len(token) < 32:
+        raise HTTPException(400, "Invalid device_token")
+    apns.register_device(user["user_id"], token, req.platform or "ios")
+    return {"status": "ok"}
+
+
+@app.delete("/user/device-token")
+def unregister_device_token(req: DeviceTokenRequest, user: dict = Depends(get_current_user)):
+    """Remove a device token (on logout). Only removes if it belongs to caller."""
+    from app import apns
+    from app.db import get_db
+    token = (req.device_token or "").strip()
+    if not token:
+        return {"status": "ok"}
+    # Only delete if token is registered to this user (defensive: another
+    # account may have re-registered it, in which case we leave it alone).
+    db = get_db()
+    db.execute(
+        "DELETE FROM user_devices WHERE device_token = ? AND user_id = ?",
+        (token, user["user_id"]),
+    )
+    db.commit()
+    return {"status": "ok"}
+
+
 # ── Workspace endpoints ──
 
 class CreateWorkspaceRequest(BaseModel):
@@ -608,6 +664,8 @@ def api_rename_workspace(workspace_id: str, req: RenameWorkspaceRequest,
     """Rename a workspace (owner only)."""
     if not rename_workspace(workspace_id, req.name, user["user_id"]):
         raise HTTPException(403, "Not allowed or workspace not found")
+    notify_event(workspace_id, "workspace_settings_changed",
+                 actor_user_id=user["user_id"])
     return {"status": "ok"}
 
 
@@ -625,7 +683,8 @@ def api_update_workspace_settings(workspace_id: str, settings: dict,
     """Update workspace settings (owner only)."""
     if not update_workspace_settings(workspace_id, settings, user["user_id"]):
         raise HTTPException(403, "Not allowed or workspace not found")
-    _ws_broadcast_sync(workspace_id, "workspace_settings_changed")
+    notify_event(workspace_id, "workspace_settings_changed",
+                 actor_user_id=user["user_id"])
     return {"status": "ok"}
 
 
@@ -774,7 +833,9 @@ def _run_translate_task(request_id: str, workspace_id: str, target_language: str
         _ws_broadcast_sync(workspace_id, "request_status_changed",
                            request_id=request_id, status="completed",
                            summary=summary, message=summary)
-        _ws_broadcast_sync(workspace_id, "workspace_data_changed")
+        notify_event(workspace_id, "inventory_changed",
+                     actor_user_id=user_id,
+                     context={"summary": summary})
         print(f"[translate] {request_id} completed: {summary}")
 
     except Exception as e:
@@ -807,6 +868,7 @@ def api_leave_workspace(workspace_id: str, user: dict = Depends(get_current_user
     """Leave a workspace (non-owners only)."""
     if not leave_workspace(workspace_id, user["user_id"]):
         raise HTTPException(400, "Cannot leave (are you the owner?)")
+    notify_event(workspace_id, "member_left", actor_user_id=user["user_id"])
     return {"status": "ok"}
 
 
@@ -827,6 +889,7 @@ def api_remove_member(workspace_id: str, target_user_id: str,
     """Remove a member from workspace (owner only)."""
     if not remove_member(workspace_id, target_user_id, user["user_id"]):
         raise HTTPException(403, "Not allowed")
+    notify_event(workspace_id, "member_removed", actor_user_id=user["user_id"])
     return {"status": "ok"}
 
 
@@ -860,7 +923,8 @@ def api_join_workspace(req: JoinRequest, user: dict = Depends(get_current_user))
     result = accept_invite(req.code, user["user_id"])
     if not result:
         raise HTTPException(400, "Invalid or expired invite code")
-    _ws_broadcast_sync(result.get("workspace_id", ""), "workspace_members_changed")
+    notify_event(result.get("workspace_id", ""), "member_joined",
+                 actor_user_id=user["user_id"])
     return result
 
 
@@ -1062,17 +1126,27 @@ def get_request_status(request_id: str, user: dict = Depends(get_current_user)):
 @app.get("/workspaces/{workspace_id}/history")
 def list_workspace_history(workspace_id: str, limit: int = 50,
                            user: dict = Depends(get_current_user)):
-    """List all requests for a workspace (from all users). Includes on-disk + in-memory."""
+    """List all requests for a workspace (from all users). Includes on-disk + in-memory.
+
+    Each entry carries `requested_by` (user_id) and `requested_by_name`
+    (display name, or email local-part fallback) so the history detail page
+    can show *who* made each change in a shared workspace.
+    """
     if not check_permission(workspace_id, user["user_id"], "view"):
         raise HTTPException(403, "Not a member")
 
     entries = []
 
-    # In-memory (active/recent)
+    # In-memory (active/recent). Note: `user_id` here is the *author*, not the
+    # workspace — we treat it as requested_by for display purposes.
     with _lock:
         for e in _requests.values():
             if e.get("workspace_id") == workspace_id or e.get("user_id") == workspace_id:
-                entries.append({k: v for k, v in e.items() if k != "language"})
+                copy = {k: v for k, v in e.items() if k != "language"}
+                # In-memory requests store the author in user_id; copy it across.
+                if copy.get("workspace_id") == workspace_id and not copy.get("requested_by"):
+                    copy["requested_by"] = copy.get("user_id", "")
+                entries.append(copy)
 
     # On-disk (completed, persisted)
     seen_ids = {e.get("request_id") for e in entries}
@@ -1122,7 +1196,31 @@ def list_workspace_history(workspace_id: str, limit: int = 50,
                 continue
 
     entries.sort(key=lambda x: x.get("created_at", ""), reverse=True)
-    return entries[:limit]
+    entries = entries[:limit]
+
+    # Batch-resolve author display names for the entries we're about to return.
+    # Single SQL lookup per unique user_id — avoids N+1 on large histories.
+    unique_authors = {e.get("requested_by") for e in entries if e.get("requested_by")}
+    if unique_authors:
+        from app.db import get_db
+        db = get_db()
+        placeholders = ",".join("?" * len(unique_authors))
+        rows = db.execute(
+            f"SELECT user_id, name, email FROM users WHERE user_id IN ({placeholders})",
+            list(unique_authors),
+        ).fetchall()
+        name_by_id = {}
+        for r in rows:
+            display = (r["name"] or "").strip()
+            if not display:
+                display = (r["email"] or "").split("@")[0]
+            name_by_id[r["user_id"]] = display
+        for e in entries:
+            uid = e.get("requested_by")
+            if uid:
+                e["requested_by_name"] = name_by_id.get(uid, "")
+
+    return entries
 
 
 @app.delete("/workspaces/{workspace_id}/history/{request_id}")
@@ -1272,7 +1370,9 @@ def undo_request_endpoint(request_id: str, user: dict = Depends(get_current_user
     ok = undo_request(request_id)
     if not ok:
         raise HTTPException(404, "Request not found or no pre-snapshot available")
-    _ws_broadcast_sync(workspace_id, "workspace_data_changed", changed_by="undo")
+    notify_event(workspace_id, "inventory_changed",
+                 actor_user_id=user["user_id"],
+                 ws_payload={"changed_by": "undo"})
     return {"status": "ok", "request_id": request_id}
 
 
@@ -1298,7 +1398,9 @@ def redo_request_endpoint(request_id: str, user: dict = Depends(get_current_user
     ok = redo_request(request_id)
     if not ok:
         raise HTTPException(404, "Request not found, not undone, or no diff available")
-    _ws_broadcast_sync(workspace_id, "workspace_data_changed", changed_by="redo")
+    notify_event(workspace_id, "inventory_changed",
+                 actor_user_id=user["user_id"],
+                 ws_payload={"changed_by": "redo"})
     return {"status": "ok", "request_id": request_id}
 
 
@@ -1369,6 +1471,133 @@ def api_sync_workspace_data(workspace_id: str, data: WorkspaceData,
                     seen.add(k)
         return out
 
+    def _merge_table(
+        server_rows: list[dict],
+        incoming_rows: list[dict],
+        table_label: str,
+    ) -> tuple[list[dict], int]:
+        """Merge client-sent rows into the server state using row_id as the
+        primary key (with name as a legacy fallback).
+
+        This is what makes renames work: a client that changes `name` while
+        keeping `row_id` matches the existing server row by ID and updates
+        it in place — instead of the old name-keyed logic, which created a
+        brand-new server row every time a name was edited.
+
+        Returns (merged_rows, accepted_count). Conflicts are appended to the
+        outer `conflicts` list.
+        """
+        nonlocal accepted
+
+        # Copy server rows so we can mutate freely without corrupting input.
+        merged = [dict(r) for r in server_rows]
+
+        # Lookup indices → point at positions in `merged`. Rows can have
+        # either a row_id, a name, or both; we index by whichever we have so
+        # incoming rows can match via either route.
+        by_id: dict[str, int] = {}
+        by_name: dict[str, int] = {}
+        for i, r in enumerate(merged):
+            rid = (r.get("row_id") or "").strip()
+            nm = (r.get("name") or "").strip()
+            if rid:
+                by_id[rid] = i
+            if nm and nm not in by_name:
+                by_name[nm] = i
+
+        local_accepted = 0
+
+        for incoming in incoming_rows:
+            inc_name = (incoming.get("name") or "").strip()
+            if not inc_name:
+                continue  # Rows without a name are meaningless — skip.
+            inc_rid = (incoming.get("row_id") or "").strip()
+
+            # Match: row_id wins. If that misses (or client omitted id),
+            # fall back to name for legacy compatibility.
+            idx: int | None = None
+            matched_by_id = False
+            if inc_rid:
+                idx = by_id.get(inc_rid)
+                matched_by_id = idx is not None
+            if idx is None:
+                idx = by_name.get(inc_name)
+
+            if idx is None:
+                # Net-new row. Assign a row_id server-side if the client
+                # didn't provide one so future clients can match by ID.
+                new_row = dict(incoming)
+                if not (new_row.get("row_id") or "").strip():
+                    new_row["row_id"] = uuid.uuid4().hex
+                new_row["_version"] = "1"
+                new_row["updated_at"] = now
+                merged.append(new_row)
+                new_idx = len(merged) - 1
+                by_id[new_row["row_id"]] = new_idx
+                by_name[inc_name] = new_idx
+                local_accepted += 1
+                continue
+
+            server_row = merged[idx]
+            client_ver = _parse_version(incoming.get("_version", "0"))
+            server_ver = _parse_version(server_row.get("_version", "0"))
+
+            if client_ver < server_ver:
+                # Stale write — server's version is newer. Log the conflict
+                # and leave the server row as-is.
+                conflicts.append({
+                    "table": table_label,
+                    "item": inc_name,
+                    "client_version": client_ver,
+                    "server_version": server_ver,
+                    "client_wanted": {k: v for k, v in incoming.items() if k not in ("_version", "updated_at")},
+                    "server_kept": {k: v for k, v in server_row.items() if k not in ("_version", "updated_at")},
+                })
+                continue
+
+            # Fresh write (client_ver >= server_ver). Check whether anything
+            # actually changed — ignoring the bookkeeping fields — before
+            # bumping the version, otherwise every sync creates a new revision.
+            def _data_fields(row: dict) -> dict:
+                return {k: v for k, v in row.items() if k not in ("_version", "updated_at")}
+
+            inc_fields = _data_fields(incoming)
+            srv_fields = _data_fields(server_row)
+
+            # Backfill row_id on the server row if we matched by name and the
+            # server didn't yet have one — lets the next rename match by ID.
+            if not matched_by_id and inc_rid and not (server_row.get("row_id") or "").strip():
+                server_row["row_id"] = inc_rid
+                by_id[inc_rid] = idx
+                srv_fields = _data_fields(server_row)
+
+            if inc_fields == srv_fields:
+                # No-op write — don't churn versions or generate history noise.
+                continue
+
+            new_row = dict(incoming)
+            # Preserve row_id — the merge must never forget it, even if the
+            # client somehow sends an empty one.
+            new_row["row_id"] = server_row.get("row_id") or inc_rid or uuid.uuid4().hex
+            new_row["_version"] = str(server_ver + 1)
+            new_row["updated_at"] = now
+
+            # If the name changed, update the by_name index so subsequent
+            # rows in the same batch see the new name.
+            old_name = (server_row.get("name") or "").strip()
+            new_name = (new_row.get("name") or "").strip()
+            if old_name and old_name != new_name and by_name.get(old_name) == idx:
+                del by_name[old_name]
+            if new_name:
+                by_name[new_name] = idx
+            by_id[new_row["row_id"]] = idx
+
+            merged[idx] = new_row
+            local_accepted += 1
+
+        accepted += local_accepted
+        return merged, local_accepted
+
     with WorkspaceLock(ws_dir):
         # Capture before-state inside lock to avoid race conditions
         _before_items = read_csv_rows(ws_dir / "items.csv") if (ws_dir / "items.csv").exists() else []
@@ -1377,52 +1606,11 @@ def api_sync_workspace_data(workspace_id: str, data: WorkspaceData,
         if data.items:
             server_path = ws_dir / "items.csv"
             server_rows = read_csv_rows(server_path) if server_path.exists() else []
-            server_by_name = {r.get("name", ""): r for r in server_rows if r.get("name")}
-            incoming_by_name = {r.get("name", ""): r for r in data.items if r.get("name")}
-
-            merged = dict(server_by_name)
-
-            for name, incoming_row in incoming_by_name.items():
-                server_row = server_by_name.get(name)
-
-                if not server_row:
-                    # New item from client
-                    incoming_row["_version"] = "1"
-                    incoming_row["updated_at"] = now
-                    merged[name] = incoming_row
-                    accepted += 1
-                else:
-                    client_ver = _parse_version(incoming_row.get("_version", "0"))
-                    server_ver = _parse_version(server_row.get("_version", "0"))
-
-                    if client_ver >= server_ver:
-                        # Only accept if actual data fields changed (ignore _version, updated_at)
-                        data_fields = {k: v for k, v in incoming_row.items() if k not in ("_version", "updated_at")}
-                        server_fields = {k: v for k, v in server_row.items() if k not in ("_version", "updated_at")}
-                        if data_fields != server_fields:
-                            incoming_row["_version"] = str(server_ver + 1)
-                            incoming_row["updated_at"] = now
-                            merged[name] = incoming_row
-                            accepted += 1
-                        # else: no real change — keep server row as-is
-                    else:
-                        # CONFLICT: server has newer version
-                        # Server wins, but log the client's rejected change
-                        conflicts.append({
-                            "table": "items",
-                            "item": name,
-                            "client_version": client_ver,
-                            "server_version": server_ver,
-                            "client_wanted": {k: v for k, v in incoming_row.items() if k not in ("_version", "updated_at")},
-                            "server_kept": {k: v for k, v in server_row.items() if k not in ("_version", "updated_at")},
-                        })
-
-            # Write merged items
-            merged_rows = list(merged.values())
+            merged_rows, _ = _merge_table(server_rows, data.items, "items")
             if merged_rows:
                 fieldnames = _collect_fieldnames(
                     merged_rows,
-                    ["name", "quantity", "unit", "location", "expiry_date",
+                    ["row_id", "name", "quantity", "unit", "location", "expiry_date",
                      "low_stock_threshold", "category", "tags", "updated_at",
                      "notes", "_version"],
                 )
@@ -1431,52 +1619,16 @@ def api_sync_workspace_data(workspace_id: str, data: WorkspaceData,
                     w.writeheader()
                     w.writerows(merged_rows)
 
-        # Shopping: row-level version conflict handling, same as items.
-        # Missing rows in client payload are preserved (no implicit deletions).
+        # Shopping: same row_id-keyed merge. Missing rows in client payload
+        # are preserved (no implicit deletions by omission).
         if data.shopping is not None:
             server_path = ws_dir / "shopping.csv"
             server_rows = read_csv_rows(server_path) if server_path.exists() else []
-            server_by_name = {r.get("name", ""): r for r in server_rows if r.get("name")}
-            incoming_by_name = {r.get("name", ""): r for r in data.shopping if r.get("name")}
-
-            merged = dict(server_by_name)
-
-            for name, incoming_row in incoming_by_name.items():
-                server_row = server_by_name.get(name)
-
-                if not server_row:
-                    incoming_row["_version"] = "1"
-                    incoming_row["updated_at"] = now
-                    merged[name] = incoming_row
-                    accepted += 1
-                else:
-                    client_ver = _parse_version(incoming_row.get("_version", "0"))
-                    server_ver = _parse_version(server_row.get("_version", "0"))
-
-                    if client_ver >= server_ver:
-                        data_fields = {k: v for k, v in incoming_row.items() if k not in ("_version", "updated_at")}
-                        server_fields = {k: v for k, v in server_row.items() if k not in ("_version", "updated_at")}
-                        if data_fields != server_fields:
-                            incoming_row["_version"] = str(server_ver + 1)
-                            incoming_row["updated_at"] = now
-                            merged[name] = incoming_row
-                            accepted += 1
-                    else:
-                        conflicts.append({
-                            "table": "shopping",
-                            "item": name,
-                            "client_version": client_ver,
-                            "server_version": server_ver,
-                            "client_wanted": {k: v for k, v in incoming_row.items() if k not in ("_version", "updated_at")},
-                            "server_kept": {k: v for k, v in server_row.items() if k not in ("_version", "updated_at")},
-                        })
-                        merged[name] = server_row
-
-            merged_rows = list(merged.values())
+            merged_rows, _ = _merge_table(server_rows, data.shopping, "shopping")
             if merged_rows:
                 fieldnames = _collect_fieldnames(
                     merged_rows,
-                    ["name", "shopping_qty", "unit", "updated_at", "_version"],
+                    ["row_id", "name", "shopping_qty", "unit", "updated_at", "_version"],
                 )
                 with open(server_path, "w", newline="", encoding="utf-8") as f:
                     w = csvmod.DictWriter(f, fieldnames=fieldnames)
@@ -1485,7 +1637,7 @@ def api_sync_workspace_data(workspace_id: str, data: WorkspaceData,
             else:
                 # Keep file present with headers after full clear.
                 with open(server_path, "w", newline="", encoding="utf-8") as f:
-                    w = csvmod.DictWriter(f, fieldnames=["name", "shopping_qty", "unit", "updated_at", "_version"])
+                    w = csvmod.DictWriter(f, fieldnames=["row_id", "name", "shopping_qty", "unit", "updated_at", "_version"])
                     w.writeheader()
 
     # Log conflicts to workspace conflict log
@@ -1509,8 +1661,10 @@ def api_sync_workspace_data(workspace_id: str, data: WorkspaceData,
         _record_sync_history(workspace_id, user, accepted, data.description, ws_dir,
                              _before_items, _before_shopping)
 
-    # Broadcast data change to all connected clients (except the one who synced)
-    _ws_broadcast_sync(workspace_id, "workspace_data_changed", changed_by=user.get("email", ""))
+    # Broadcast data change to all connected clients + push to other members
+    notify_event(workspace_id, "inventory_changed",
+                 actor_user_id=user["user_id"],
+                 ws_payload={"changed_by": user.get("email", "")})
 
     return {
         "status": "ok" if not conflicts else "conflicts",
@@ -1587,7 +1741,10 @@ def api_restore_snapshot(workspace_id: str, req: RestoreRequest,
             except (json.JSONDecodeError, Exception):
                 continue
 
-    _ws_broadcast_sync(workspace_id, "workspace_data_changed", changed_by="restore")
+    notify_event(workspace_id, "inventory_changed",
+                 actor_user_id=user["user_id"],
+                 ws_payload={"changed_by": "restore"},
+                 context={"summary": f"Restored to {req.date}"})
     # Extra broadcast so HistoryView reloads (status change event forces refetch)
     _ws_broadcast_sync(workspace_id, "request_status_changed",
                        request_id="restore", status="completed", message="", summary="")
@@ -1675,6 +1832,7 @@ async def startup():
     """Initialize SQLite, capture event loop, test SMTP, start scheduler."""
     global _main_event_loop
     _main_event_loop = asyncio.get_running_loop()
+    notifications.set_event_loop(_main_event_loop)
 
     # Initialize SQLite database + migrate from JSON
     from app.db import init_db, migrate_from_json

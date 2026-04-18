@@ -15,9 +15,6 @@
 #### P2: Fix voice flow — show transcription before executing
 After recording, show transcribed text with Confirm/Edit/Cancel. Currently dismisses immediately — user can't catch mishearing. This is the #1 trust-killer.
 
-#### P0: Fix shopping "bought" workflow
-"Mark done" then "Add checked to inventory" is confusing two-step. Simplify: one-tap "bought" → adds to inventory + removes from shopping. Localize the agent request text.
-
 #### P0: Camera → receipt → bulk-add items
 Photograph a grocery receipt → vision API extracts items + quantities + prices → bulk-add to inventory. Flow: camera button on inventory page → take photo or select from gallery → send to OpenAI vision API → parse structured item list → preview items with edit/confirm → bulk-add to inventory CSV via agent request.
 
@@ -52,9 +49,6 @@ Red dot for expired, orange for near-expiry, yellow for low-stock. Data exists i
 #### P1: Quick quantity edit
 Tap-hold or swipe on tile → +/- stepper appears. Most common action shouldn't need 3 taps to reach detail view.
 
-#### P2: Bubble position persistence
-Items in the inventory grid don't remember their position — after drag-reorder, next refresh snaps them back to default sort. Need a `sort_order` column in items.csv (integer) that's updated on drag-reorder and used for sorting. Same for folders. Sync through the normal diff pipeline so collaborators see consistent order.
-
 #### P1: Consumption tracking (implicit)
 Track how fast items deplete based on quantity changes over time. Estimate consumption rate. Show "runs out in ~X days" on item detail.
 
@@ -76,9 +70,6 @@ Voice queries answered by agent. Already supported by query steps — make it mo
 
 #### P2: Drag-to-folder discovery hint
 First time user has 2+ ungrouped items, show tooltip: "Drag one item onto another to create a folder."
-
-#### P2: Item count per folder
-Show "(5 items)" next to collapsed folder name.
 
 ---
 

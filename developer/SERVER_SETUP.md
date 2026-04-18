@@ -51,6 +51,14 @@ export SMTP_PORT="587"
 export SMTP_USER="yue.li@greybay.org"          # Login email (authenticates with SMTP server)
 export SMTP_PASS="your-email-password"          # Email account password
 export SMTP_FROM="Butler <noreply@greybay.org>" # Display name + alias (must be configured alias of SMTP_USER)
+
+# Push notifications (APNs). Omit these to disable push — server still runs
+# and the WebSocket path for real-time updates is unaffected.
+export APNS_KEY_PATH="/home/ubuntu/Butler/secrets/AuthKey_ABC1234567.p8"
+export APNS_KEY_ID="ABC1234567"                   # 10-char Key ID from Apple Developer
+export APNS_TEAM_ID="XYZ9876543"                  # 10-char Team ID from Apple Developer
+export APNS_BUNDLE_ID="org.greybay.butler"        # App bundle identifier
+# export APNS_USE_SANDBOX="1"                     # Uncomment for TestFlight/dev builds
 ```
 
 Then: `source ~/.profile`
@@ -61,6 +69,26 @@ Then: `source ~/.profile`
 - `SMTP_HOST` = Microsoft 365 uses `smtp.office365.com`, Gmail uses `smtp.gmail.com`
 - For Gmail: use an App Password (https://myaccount.google.com/apppasswords), not your regular password
 - For Microsoft 365: enable SMTP AUTH in GoDaddy → Microsoft 365 → Manage → Advanced Settings
+
+### APNs auth key (push notifications)
+
+1. Sign in to the [Apple Developer portal](https://developer.apple.com/account).
+2. **Certificates, Identifiers & Profiles → Keys → + (create)**.
+3. Name: `Butler APNs`. Enable **Apple Push Notifications service (APNs)**. Continue → Register.
+4. **Download the `.p8` file** (you can only download it once — keep a backup).
+5. Note the **Key ID** (10 chars) shown on the same page.
+6. Find the **Team ID** under the account membership details (or top-right of the developer portal).
+7. Upload the `.p8` to the server, e.g. `~/Butler/secrets/AuthKey_<KeyID>.p8`, and set `APNS_KEY_PATH` to its full path.
+8. Install the Python deps on the server:
+
+   ```bash
+   source main_server/.venv/bin/activate
+   pip install PyJWT "httpx[http2]"
+   ```
+
+9. Restart the server and confirm push works by modifying a shared workspace from one account — the other members' devices should receive a banner within ~1 second.
+
+`APNS_USE_SANDBOX="1"` is only needed when installing the app directly from Xcode to a device. Production / TestFlight installs always go through the production APNs gateway.
 
 ## 7. HTTPS (nginx + Let's Encrypt)
 
