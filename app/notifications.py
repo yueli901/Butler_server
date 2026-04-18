@@ -155,6 +155,31 @@ def _resolve_actor_name(actor_user_id: str | None) -> str:
     return ""
 
 
+def _filter_by_notification_preferences(user_ids: list[str], event_type: str) -> list[str]:
+    """Filter recipient user_ids by their notification preferences.
+
+    All current event types map to the single `notify_inventory_changes`
+    column. If a user has it set to 0 they get no push for any of them.
+    Future event types (e.g. `comment_added`) can introduce new columns and
+    branch here without touching the fan-out logic.
+    """
+    if not user_ids:
+        return []
+    try:
+        from .db import get_db
+        db = get_db()
+        placeholders = ",".join("?" * len(user_ids))
+        rows = db.execute(
+            f"SELECT user_id, notify_inventory_changes FROM users WHERE user_id IN ({placeholders})",
+            user_ids,
+        ).fetchall()
+        enabled = {r["user_id"] for r in rows if r["notify_inventory_changes"]}
+        return [uid for uid in user_ids if uid in enabled]
+    except Exception as e:
+        print(f"[notify] preference filter failed: {e}")
+        return user_ids  # Fail open — don't silently drop pushes on DB error.
+
+
 def _resolve_workspace_meta(workspace_id: str) -> tuple[str, str, list[str]]:
     """Returns (workspace_name, language, member_user_ids)."""
     try:
@@ -262,6 +287,14 @@ def _push_fanout(workspace_id: str, event_type: str, spec: dict,
     try:
         ws_name, lang, member_ids = _resolve_workspace_meta(workspace_id)
         recipients = [uid for uid in member_ids if uid and uid != actor_user_id]
+        if not recipients:
+            return
+
+        # Respect per-user notification preferences. For now all push events
+        # are gated by a single `notify_inventory_changes` flag; when more
+        # preference columns exist (invites, comments, etc.) this function
+        # can branch on `event_type`.
+        recipients = _filter_by_notification_preferences(recipients, event_type)
         if not recipients:
             return
 

@@ -623,6 +623,44 @@ def unregister_device_token(req: DeviceTokenRequest, user: dict = Depends(get_cu
     return {"status": "ok"}
 
 
+# ── Per-user notification preferences ──
+#
+# Single source of truth across all a user's devices. Toggling from one
+# device takes effect on every other signed-in device immediately. Server
+# checks these flags before APNs fan-out (see `notifications._push_fanout`).
+
+class NotificationPreferences(BaseModel):
+    notify_inventory_changes: bool = True
+
+
+@app.get("/user/notification-preferences", response_model=NotificationPreferences)
+def get_notification_preferences(user: dict = Depends(get_current_user)):
+    from app.db import get_db
+    db = get_db()
+    row = db.execute(
+        "SELECT notify_inventory_changes FROM users WHERE user_id = ?",
+        (user["user_id"],),
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, "User not found")
+    return NotificationPreferences(
+        notify_inventory_changes=bool(row["notify_inventory_changes"]),
+    )
+
+
+@app.put("/user/notification-preferences", response_model=NotificationPreferences)
+def update_notification_preferences(prefs: NotificationPreferences,
+                                    user: dict = Depends(get_current_user)):
+    from app.db import get_db
+    db = get_db()
+    db.execute(
+        "UPDATE users SET notify_inventory_changes = ? WHERE user_id = ?",
+        (1 if prefs.notify_inventory_changes else 0, user["user_id"]),
+    )
+    db.commit()
+    return prefs
+
+
 # ── Workspace endpoints ──
 
 class CreateWorkspaceRequest(BaseModel):

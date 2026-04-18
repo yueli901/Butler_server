@@ -131,6 +131,27 @@ def init_db():
     """)
     db.commit()
 
+    # ── Additive column migrations ──
+    # Adding columns after the initial release requires `ALTER TABLE ADD
+    # COLUMN` — `CREATE TABLE IF NOT EXISTS` above is a no-op on existing
+    # databases and won't introduce new columns. Keep this block idempotent:
+    # each column check runs once at startup and is skipped if already
+    # present. Add new columns here as the schema evolves.
+    _add_column_if_missing(db, "users", "notify_inventory_changes", "INTEGER NOT NULL DEFAULT 1")
+
+
+def _add_column_if_missing(db: sqlite3.Connection, table: str, column: str, decl: str) -> None:
+    """Add a column to an existing table only if it's not already there.
+
+    SQLite has no ADD COLUMN IF NOT EXISTS, so we inspect `PRAGMA table_info`.
+    """
+    cols = {row["name"] for row in db.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column in cols:
+        return
+    db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+    db.commit()
+    print(f"[db] added column {table}.{column}")
+
 
 def migrate_from_json():
     """One-time migration: import existing users.json and workspaces.json into SQLite."""
