@@ -1531,13 +1531,42 @@ def api_get_snapshots(workspace_id: str, user: dict = Depends(get_current_user))
 @app.post("/workspaces/{workspace_id}/snapshots/restore")
 def api_restore_snapshot(workspace_id: str, req: RestoreRequest,
                          user: dict = Depends(get_current_user)):
-    """Restore workspace from a daily snapshot."""
+    """Restore workspace from a daily snapshot.
+
+    Restoring reverts inventory to a prior state. All existing history entries
+    (for this workspace) are cleared — they reference changes that no longer
+    make sense after the rollback (diffs may not apply cleanly, undo/redo
+    would be inconsistent). Start with a clean history after restore.
+    """
     if not check_permission(workspace_id, user["user_id"], "edit"):
         raise HTTPException(403, "No edit permission")
     ok = restore_snapshot(f"workspaces/{workspace_id}", req.date)
     if not ok:
         raise HTTPException(404, f"Snapshot not found: {req.date}")
+
+    # Clear all history for this workspace — in-memory tracker + on-disk request dirs
+    with _lock:
+        to_remove = [rid for rid, e in _requests.items()
+                     if e.get("workspace_id") == workspace_id or e.get("user_id") == workspace_id]
+        for rid in to_remove:
+            del _requests[rid]
+
+    if REQUESTS_DIR.exists():
+        for req_dir in REQUESTS_DIR.iterdir():
+            request_path = req_dir / "request.json"
+            if not request_path.exists():
+                continue
+            try:
+                meta = json.loads(request_path.read_text(encoding="utf-8"))
+                if meta.get("user") == workspace_id:
+                    shutil.rmtree(req_dir, ignore_errors=True)
+            except (json.JSONDecodeError, Exception):
+                continue
+
     _ws_broadcast_sync(workspace_id, "workspace_data_changed", changed_by="restore")
+    # Extra broadcast so HistoryView reloads (status change event forces refetch)
+    _ws_broadcast_sync(workspace_id, "request_status_changed",
+                       request_id="restore", status="completed", message="", summary="")
     return {"status": "ok", "workspace_id": workspace_id, "restored_to": req.date}
 
 
