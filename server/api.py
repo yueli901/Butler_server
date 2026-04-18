@@ -313,10 +313,16 @@ def _record_sync_history(workspace_id: str, user: dict, accepted: int,
         }
 
     # Background: call LLM to generate a clean summary and update records
+    # Look up workspace language to produce the summary in user's language
+    ws_settings = get_workspace_settings(workspace_id)
+    lang_code = ws_settings.get("language", "en")
+    lang_name = {"zh-Hans": "Simplified Chinese", "zh-Hant": "Traditional Chinese",
+                 "ja": "Japanese", "en": "English"}.get(lang_code, "English")
+
     def _summarize():
         try:
             from app.agent_interface import summarize_sync_changes
-            summary = summarize_sync_changes(diff_text, language="English")
+            summary = summarize_sync_changes(diff_text, language=lang_name)
             if not summary:
                 return
 
@@ -977,10 +983,15 @@ async def submit_voice_request(
                               request_text, language)
 
     # Parallel: generate concise title from transcriptions (doesn't block response)
+    ws_settings = get_workspace_settings(workspace_id)
+    lang_code = ws_settings.get("language", language or "en")
+    lang_name = {"zh-Hans": "Simplified Chinese", "zh-Hant": "Traditional Chinese",
+                 "ja": "Japanese", "en": "English"}.get(lang_code, "English")
+
     def _summarize_title():
         try:
             from app.agent_interface import summarize_request_title
-            title = summarize_request_title(request_text, apple_transcript or "", language)
+            title = summarize_request_title(request_text, apple_transcript or "", lang_name)
             if title:
                 with _lock:
                     if request_id in _requests:

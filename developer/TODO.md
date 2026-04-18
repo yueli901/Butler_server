@@ -52,6 +52,9 @@ Red dot for expired, orange for near-expiry, yellow for low-stock. Data exists i
 #### P1: Quick quantity edit
 Tap-hold or swipe on tile → +/- stepper appears. Most common action shouldn't need 3 taps to reach detail view.
 
+#### P2: Bubble position persistence
+Items in the inventory grid don't remember their position — after drag-reorder, next refresh snaps them back to default sort. Need a `sort_order` column in items.csv (integer) that's updated on drag-reorder and used for sorting. Same for folders. Sync through the normal diff pipeline so collaborators see consistent order.
+
 #### P1: Consumption tracking (implicit)
 Track how fast items deplete based on quantity changes over time. Estimate consumption rate. Show "runs out in ~X days" on item detail.
 
