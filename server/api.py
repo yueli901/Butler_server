@@ -230,6 +230,263 @@ def _write_csv_from_dicts(path: Path, rows: list[dict]):
         w.writerows(rows)
 
 
+# ── History collapse helpers ─────────────────────────────────────────────
+#
+# A purely deterministic merge: when the new sync is an N→M quantity change to
+# a single item AND the immediately-previous history entry for this workspace
+# is also an N→M quantity change to the *same* item, the two are combined
+# into one entry. Rapid swipe-to-qty sessions (many ticks per second) thus
+# produce one history line instead of dozens, without any fuzzy heuristics:
+# the conditions are checked against the structured diff only.
+#
+# Break conditions (fall through to creating a fresh history entry):
+#   • Adds or removes anywhere in the diff (includes qty→0 deletes).
+#   • More than one modified item.
+#   • Any field other than `quantity` / `shopping_qty` changed.
+#   • The two diffs target different items (different `name`).
+#   • No previous entry exists, or the previous entry wasn't qty-only.
+#
+# Special case: if the merged net change is zero (e.g. +1 then −1 back to the
+# original qty), the previous entry is removed entirely — the user effectively
+# undid their own change.
+
+
+def _build_sync_placeholder(lang: str, accepted: int) -> str:
+    """Localized placeholder shown in history until the LLM summarizer runs."""
+    if lang.startswith("zh"):
+        return f"手动编辑（{accepted} 项更改）"
+    if lang.startswith("ja"):
+        return f"手動編集({accepted} 件変更)"
+    return f"Manual edit ({accepted} changes)"
+
+
+def _qty_only_change_signature(diffs: list[dict]) -> tuple[str, str] | None:
+    """If `diffs` collectively represents a single-item, quantity-only change,
+    return `(item_name, field_name)` identifying the change; else None.
+
+    Qty-only means: exactly one `modified` entry across all diffs, no `added`
+    or `removed` entries anywhere, and that entry changed exactly one field
+    which must be `quantity` or `shopping_qty`. Zero values on either side
+    (was=0 or now=0) disqualify the diff — a 0 transition is a delete or an
+    un-delete, not an adjustment, and should stay as its own history record.
+    """
+    modified_entries: list[dict] = []
+    for d in diffs:
+        if d.get("added") or d.get("removed"):
+            return None
+        modified_entries.extend(d.get("modified", []))
+
+    if len(modified_entries) != 1:
+        return None
+
+    entry = modified_entries[0]
+    changes = entry.get("changes", {})
+    if len(changes) != 1:
+        return None
+
+    field = next(iter(changes))
+    if field not in ("quantity", "shopping_qty"):
+        return None
+
+    change = changes[field]
+    try:
+        was = int(str(change.get("was", "0")).strip() or "0")
+        now = int(str(change.get("now", "0")).strip() or "0")
+    except (ValueError, TypeError):
+        return None
+    if was == 0 or now == 0:
+        return None  # Delete or restore — not a collapsible adjustment.
+
+    return entry.get("name", ""), field
+
+
+def _merge_qty_diffs(prev_diffs: list[dict], new_diffs: list[dict]) -> list[dict]:
+    """Merge two qty-only diffs referring to the same item/field. Resulting
+    diff keeps the OLDEST `was` (from prev) and NEWEST `now` (from new).
+
+    Preconditions (caller enforces): both diffs pass
+    `_qty_only_change_signature` and return equal signatures.
+    """
+    merged = [
+        {**d, "modified": [{**m, "changes": {k: dict(v) for k, v in m.get("changes", {}).items()}}
+                           for m in d.get("modified", [])]}
+        for d in new_diffs
+    ]
+
+    # Build a lookup of prev's "was" values by (name, field).
+    prev_was: dict[tuple[str, str], str] = {}
+    for d in prev_diffs:
+        for m in d.get("modified", []):
+            for field, change in m.get("changes", {}).items():
+                prev_was[(m.get("name", ""), field)] = change.get("was", "")
+
+    # Overwrite each merged entry's "was" with the earlier value.
+    for d in merged:
+        for m in d.get("modified", []):
+            for field, change in m.get("changes", {}).items():
+                key = (m.get("name", ""), field)
+                if key in prev_was:
+                    change["was"] = prev_was[key]
+    return merged
+
+
+def _is_net_zero_qty_diff(diffs: list[dict]) -> bool:
+    """True iff every qty change in `diffs` has `was == now` (net-zero)."""
+    any_changes = False
+    for d in diffs:
+        for m in d.get("modified", []):
+            for field, change in m.get("changes", {}).items():
+                if field not in ("quantity", "shopping_qty"):
+                    return False
+                any_changes = True
+                try:
+                    was = int(str(change.get("was", "0")).strip() or "0")
+                    now = int(str(change.get("now", "0")).strip() or "0")
+                except (ValueError, TypeError):
+                    return False
+                if was != now:
+                    return False
+    return any_changes
+
+
+def _find_previous_workspace_request_dir(workspace_id: str) -> Path | None:
+    """Most recent on-disk request directory whose `user` field matches this
+    workspace. Iterates in reverse filename order, which (given the
+    YYYYMMDD_HHMMSS_ prefix) is reverse-chronological — first match wins.
+    """
+    if not REQUESTS_DIR.exists():
+        return None
+    for req_dir in sorted(REQUESTS_DIR.iterdir(), reverse=True):
+        if not req_dir.is_dir():
+            continue
+        meta_path = req_dir / "request.json"
+        if not meta_path.exists():
+            continue
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if meta.get("user") == workspace_id:
+            return req_dir
+    return None
+
+
+def _load_previous_diff(req_dir: Path) -> list[dict] | None:
+    diff_path = req_dir / "final_diff.json"
+    if not diff_path.exists():
+        return None
+    try:
+        data = json.loads(diff_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else None
+    except Exception:
+        return None
+
+
+def _update_history_entry_in_place(req_dir: Path, merged_diffs: list[dict],
+                                   placeholder: str, now: str,
+                                   requested_by_user_id: str):
+    """Rewrite an existing history entry's diff/summary files AND its
+    in-memory tracker state to reflect a merged diff. Keeps the original
+    `created` timestamp so undo ordering stays sensible."""
+    request_id = req_dir.name
+
+    (req_dir / "final_diff.json").write_text(
+        json.dumps(merged_diffs, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    req_json_path = req_dir / "request.json"
+    if req_json_path.exists():
+        try:
+            meta = json.loads(req_json_path.read_text(encoding="utf-8"))
+            meta["request"] = placeholder
+            # Preserve original `requested_by` if present; if empty, adopt new.
+            if not meta.get("requested_by"):
+                meta["requested_by"] = requested_by_user_id
+            req_json_path.write_text(
+                json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception as e:
+            print(f"[collapse] failed to update request.json: {e}")
+
+    result_json_path = req_dir / "result.json"
+    if result_json_path.exists():
+        try:
+            result = json.loads(result_json_path.read_text(encoding="utf-8"))
+            result["diff"] = merged_diffs
+            result["message"] = placeholder
+            if isinstance(result.get("plan"), dict):
+                result["plan"]["intent"] = placeholder
+            result_json_path.write_text(
+                json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception as e:
+            print(f"[collapse] failed to update result.json: {e}")
+
+    diff_text = format_diff_text(merged_diffs)
+    with _lock:
+        entry = _requests.get(request_id)
+        if entry is not None:
+            entry["summary"] = placeholder
+            entry["message"] = placeholder
+            entry["request_text"] = placeholder
+            entry["diff_text"] = diff_text
+            entry["completed_at"] = now
+            if isinstance(entry.get("plan"), dict):
+                entry["plan"]["intent"] = placeholder
+
+
+def _delete_history_entry_on_disk(req_dir: Path):
+    request_id = req_dir.name
+    shutil.rmtree(req_dir, ignore_errors=True)
+    with _lock:
+        _requests.pop(request_id, None)
+
+
+def _try_collapse_with_previous(workspace_id: str, new_diffs: list[dict],
+                                user_id: str, placeholder: str, now: str) -> bool:
+    """Attempt to merge `new_diffs` into the previous qty-only history entry
+    for `workspace_id`. Returns True iff the merge occurred (and the caller
+    must NOT create a new history entry). Returns False if the new diff
+    isn't qty-only OR the previous entry isn't a match — caller proceeds
+    with normal history creation.
+
+    Side effects when True:
+      • Previous entry's on-disk + in-memory state is rewritten in place.
+      • Or, if the merged change nets to zero, the previous entry is deleted.
+      • A `request_status_changed` broadcast fires so subscribed clients
+        reload history and see the updated / removed entry.
+    """
+    new_sig = _qty_only_change_signature(new_diffs)
+    if new_sig is None:
+        return False
+
+    prev_dir = _find_previous_workspace_request_dir(workspace_id)
+    if prev_dir is None:
+        return False
+
+    prev_diffs = _load_previous_diff(prev_dir)
+    if prev_diffs is None:
+        return False
+
+    if _qty_only_change_signature(prev_diffs) != new_sig:
+        return False
+
+    merged = _merge_qty_diffs(prev_diffs, new_diffs)
+
+    if _is_net_zero_qty_diff(merged):
+        request_id = prev_dir.name
+        _delete_history_entry_on_disk(prev_dir)
+        _ws_broadcast_sync(workspace_id, "request_status_changed",
+                           request_id=request_id, status="completed",
+                           summary="", message="")
+        print(f"[collapse] net-zero — removed entry {request_id}")
+        return True
+
+    _update_history_entry_in_place(prev_dir, merged, placeholder, now, user_id)
+    _ws_broadcast_sync(workspace_id, "request_status_changed",
+                       request_id=prev_dir.name, status="completed",
+                       summary=placeholder, message=placeholder)
+    print(f"[collapse] merged into {prev_dir.name} ({new_sig[0]}.{new_sig[1]})")
+    return True
+
+
 def _record_sync_history(workspace_id: str, user: dict, accepted: int,
                          description: str, ws_dir: Path,
                          before_items: list, before_shopping: list):
@@ -237,16 +494,22 @@ def _record_sync_history(workspace_id: str, user: dict, accepted: int,
 
     Computes diffs synchronously, saves with a placeholder summary,
     then spawns a background thread to generate an agent-written summary.
+
+    History collapse: if this sync's diff is a pure quantity adjustment to a
+    single item AND the immediately previous history entry for this workspace
+    is also a pure quantity adjustment to the *same* item, the two are merged
+    into one entry instead of creating a new one. This keeps rapid swipe-to-qty
+    sessions from spamming history with one record per tick. The rule is
+    strictly deterministic — see `_qty_only_change_signature` for the exact
+    conditions. Anything that isn't a pure numeric update (rename, unit
+    change, delete, add, multi-item edit) breaks the chain and gets its own
+    entry, which is what the user wants.
     """
     from app.diff_checker import diff_csv
     import csv as csvmod
     import tempfile
 
-    request_id = datetime.now().strftime("%Y%m%d_%H%M%S") + "_sync_" + uuid.uuid4().hex[:6]
-    req_dir = REQUESTS_DIR / request_id
-    req_dir.mkdir(parents=True, exist_ok=True)
-
-    # Compute diffs: write before-state to temp files, diff against current
+    # Compute diffs first — no history entry to create if nothing changed.
     diffs = []
     with tempfile.TemporaryDirectory() as tmpdir:
         tmpdir_path = Path(tmpdir)
@@ -265,20 +528,32 @@ def _record_sync_history(workspace_id: str, user: dict, accepted: int,
                 diffs.append(d)
 
     if not diffs:
-        # No actual changes detected — don't create history entry
-        shutil.rmtree(req_dir, ignore_errors=True)
-        return
+        return  # No actual changes — skip history entry entirely.
+
+    # Attempt collapse BEFORE allocating a new request_id/dir. If the new
+    # change merges into the previous entry, we reuse its ID and files.
+    _ws_lang = get_workspace_settings(workspace_id).get("language", "en")
+    collapse_placeholder = _build_sync_placeholder(_ws_lang, accepted)
+    now = datetime.now().isoformat()
+
+    if _try_collapse_with_previous(
+        workspace_id=workspace_id,
+        new_diffs=diffs,
+        user_id=user.get("user_id", ""),
+        placeholder=collapse_placeholder,
+        now=now,
+    ):
+        return  # Merged into previous entry — done.
+
+    # No collapse — proceed with a fresh entry.
+    request_id = datetime.now().strftime("%Y%m%d_%H%M%S") + "_sync_" + uuid.uuid4().hex[:6]
+    req_dir = REQUESTS_DIR / request_id
+    req_dir.mkdir(parents=True, exist_ok=True)
 
     diff_text = format_diff_text(diffs)
-    # Localized placeholder (shown until LLM summarizer produces a clean title)
-    _ws_lang = get_workspace_settings(workspace_id).get("language", "en")
-    if _ws_lang.startswith("zh"):
-        placeholder = f"手动编辑（{accepted} 项更改）"
-    elif _ws_lang.startswith("ja"):
-        placeholder = f"手動編集({accepted} 件変更)"
-    else:
-        placeholder = f"Manual edit ({accepted} changes)"
-    now = datetime.now().isoformat()
+    # `collapse_placeholder` and `now` were computed above for the collapse
+    # attempt; reuse them so the non-collapsed path renders the same string.
+    placeholder = collapse_placeholder
 
     (req_dir / "final_diff.json").write_text(
         json.dumps(diffs, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1877,6 +2152,11 @@ async def startup():
     init_db()
     migrate_from_json()
     print("[startup] SQLite database initialized")
+
+    # Report APNs configuration so missing env vars are obvious at boot
+    # instead of manifesting later as silent missing push notifications.
+    from app import apns
+    print(f"[startup] APNs: {apns.configuration_status()}")
 
     # Test SMTP connection (in thread)
     from app.config import SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS

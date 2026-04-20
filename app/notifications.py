@@ -259,14 +259,22 @@ def notify(workspace_id: str, event_type: str,
 
     _broadcast_ws(workspace_id, payload)
 
-    if spec.get("push") and apns.is_configured():
-        # APNs fan-out runs in a daemon thread so callers (often themselves
-        # background threads or request handlers) don't block on HTTP round-trips.
-        threading.Thread(
-            target=_push_fanout,
-            args=(workspace_id, event_type, spec, actor_user_id, dict(context or {})),
-            daemon=True,
-        ).start()
+    if not spec.get("push"):
+        return  # WS-only event; nothing else to do.
+
+    if not apns.is_configured():
+        # Log the specific reason once per event so it's obvious in server
+        # logs why a push was silently skipped.
+        print(f"[notify] push SKIPPED for '{event_type}': apns not configured ({apns.configuration_status()})")
+        return
+
+    # APNs fan-out runs in a daemon thread so callers (often themselves
+    # background threads or request handlers) don't block on HTTP round-trips.
+    threading.Thread(
+        target=_push_fanout,
+        args=(workspace_id, event_type, spec, actor_user_id, dict(context or {})),
+        daemon=True,
+    ).start()
 
 
 def _broadcast_ws(workspace_id: str, payload: dict) -> None:
@@ -284,18 +292,29 @@ def _broadcast_ws(workspace_id: str, payload: dict) -> None:
 
 def _push_fanout(workspace_id: str, event_type: str, spec: dict,
                  actor_user_id: str | None, context: dict) -> None:
+    """Fan out one event to APNs. Every decision point logs what it saw so a
+    missing push can be traced end-to-end from server logs: resolution,
+    actor exclusion, preference filtering, token lookup, send result.
+    """
     try:
         ws_name, lang, member_ids = _resolve_workspace_meta(workspace_id)
+        print(f"[notify] fanout '{event_type}' ws={workspace_id} name='{ws_name}' "
+              f"lang={lang} members={len(member_ids)} actor={actor_user_id}")
+
         recipients = [uid for uid in member_ids if uid and uid != actor_user_id]
         if not recipients:
+            print(f"[notify] no recipients after excluding actor — aborting fanout")
             return
 
         # Respect per-user notification preferences. For now all push events
-        # are gated by a single `notify_inventory_changes` flag; when more
-        # preference columns exist (invites, comments, etc.) this function
-        # can branch on `event_type`.
+        # are gated by a single `notify_inventory_changes` flag.
+        before_prefs = list(recipients)
         recipients = _filter_by_notification_preferences(recipients, event_type)
+        if len(recipients) != len(before_prefs):
+            dropped = [u for u in before_prefs if u not in recipients]
+            print(f"[notify] {len(dropped)} recipient(s) filtered by preferences: {dropped}")
         if not recipients:
+            print(f"[notify] all recipients opted out — aborting fanout")
             return
 
         # Build context for template substitution.
@@ -311,21 +330,27 @@ def _push_fanout(workspace_id: str, event_type: str, spec: dict,
         title = _render_template(tmpl.get("title", ""), full_ctx)
         body = _render_template(tmpl.get("body", ""), full_ctx)
         if not title and not body:
+            print(f"[notify] empty title+body for '{event_type}' — aborting fanout")
             return
 
         collapse_id = None
         if spec.get("collapse_id"):
             collapse_id = _render_template(spec["collapse_id"], full_ctx)
 
-        # Custom payload tells the app which event fired and in which workspace,
-        # so it can refetch the right data when tapped.
-        custom = {
-            "event": event_type,
-            "workspace_id": workspace_id,
-        }
+        custom = {"event": event_type, "workspace_id": workspace_id}
 
-        for token, _uid in apns.tokens_for_users(recipients):
-            apns.send(token, title=title, body=body,
-                      custom=custom, collapse_id=collapse_id)
+        tokens = apns.tokens_for_users(recipients)
+        if not tokens:
+            print(f"[notify] {len(recipients)} recipient(s) have NO registered device tokens: {recipients}")
+            return
+
+        print(f"[notify] sending '{event_type}' to {len(tokens)} device(s) "
+              f"across {len(recipients)} recipient(s)")
+        for token, uid in tokens:
+            ok = apns.send(token, title=title, body=body,
+                           custom=custom, collapse_id=collapse_id)
+            print(f"[notify]   → user={uid} token={token[:12]}… {'OK' if ok else 'FAIL'}")
     except Exception as e:
+        import traceback
         print(f"[notify] push fan-out failed for {event_type}: {e}")
+        traceback.print_exc()

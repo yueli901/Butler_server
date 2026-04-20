@@ -47,6 +47,22 @@ def is_configured() -> bool:
     return bool(APNS_KEY_PATH) and bool(APNS_KEY_ID) and bool(APNS_TEAM_ID) and jwt is not None and httpx is not None
 
 
+def configuration_status() -> str:
+    """Human-readable diagnostic for `is_configured()` — lists whichever env
+    vars or deps are missing. Call from logs when a push is skipped so we
+    know *why* at a glance.
+    """
+    missing: list[str] = []
+    if not APNS_KEY_PATH: missing.append("APNS_KEY_PATH")
+    if not APNS_KEY_ID: missing.append("APNS_KEY_ID")
+    if not APNS_TEAM_ID: missing.append("APNS_TEAM_ID")
+    if jwt is None: missing.append("PyJWT (pip install PyJWT)")
+    if httpx is None: missing.append("httpx[http2] (pip install 'httpx[http2]')")
+    if missing:
+        return "missing: " + ", ".join(missing)
+    return f"ok (host={APNS_HOST}, topic={APNS_BUNDLE_ID}, sandbox={APNS_USE_SANDBOX})"
+
+
 def _get_jwt() -> str | None:
     global _cached_jwt, _cached_jwt_expires_at
     now = time.time()
