@@ -104,3 +104,9 @@ Daily snapshots at 03:00, kept 45 days. Each agent request saves a pre-snapshot 
 | Sandbox | Docker (Python 3.11 + pandas/numpy/scipy) |
 | Auth | PBKDF2-SHA256, token-based |
 | Data | CSV files, JSON metadata |
+
+## Meet the author
+
+Built by **Yue Li**, a researcher in urban data science and AI at the University of Cambridge. Papers, code, talks and demos are collected at **[yueli.dev](https://yueli.dev)**.
+
+Project page: [yueli.dev/projects/butler](https://yueli.dev/projects/butler/)
